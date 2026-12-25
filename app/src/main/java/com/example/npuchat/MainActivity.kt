@@ -92,7 +92,7 @@ class MainActivity : Activity(), ChatSession.Listener {
         send.setOnClickListener {
             val typed = input.text.toString()
             when {
-                session.phase is Phase.Generating -> session.stop()
+                session.phase is Phase.Generating || session.phase is Phase.Compacting -> session.stop()
                 typed.isBlank() && session.draft != null -> submit(getString(R.string.describe_image))
                 else -> submit(typed)
             }
@@ -103,11 +103,13 @@ class MainActivity : Activity(), ChatSession.Listener {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
         })
         findViewById<View>(R.id.ball).setOnClickListener { toggleBall() }
+        findViewById<View>(R.id.context).setOnClickListener { showContext() }
         addSuggestions()
         setUpScrolling()
 
         session.chat.messages.forEach(::onMessageAdded)
         onPhaseChanged()
+        onContextChanged()
         onDraftChanged()
         onRecordingChanged()
     }
@@ -169,8 +171,10 @@ class MainActivity : Activity(), ChatSession.Listener {
             is Phase.Importing -> "正在导入 ${phase.percent}%" to R.color.busy
             Phase.Loading -> "正在加载到 $target" to R.color.busy
             is Phase.LoadFailed -> "$target 加载失败" to R.color.error
+            Phase.Compacting -> "正在压缩前面的对话" to R.color.busy
             is Phase.Ready, Phase.Generating -> "" to R.color.accent
         }
+        onContextChanged()
         findViewById<TextView>(R.id.title).text = session.model?.name ?: getString(R.string.app_name)
         // 一切正常时只留模型名
         findViewById<View>(R.id.status_row).setVisibleOrGone(text.isNotEmpty())
@@ -183,7 +187,7 @@ class MainActivity : Activity(), ChatSession.Listener {
         showSetup(phase)
         updateComposer()
 
-        val busy = phase is Phase.Importing || phase is Phase.Loading || phase is Phase.Generating
+        val busy = phase is Phase.Importing || phase is Phase.Loading || phase is Phase.Generating || phase is Phase.Compacting
         if (busy) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
@@ -197,6 +201,50 @@ class MainActivity : Activity(), ChatSession.Listener {
         scrollDown.setVisibleOrGone(false)
         session.chat.messages.forEach(::onMessageAdded)
         onPhaseChanged()
+        onContextChanged()
+    }
+
+    override fun onContextChanged() {
+        val chat = session.chat
+        findViewById<ContextRing>(R.id.context).apply {
+            usage = session.contextUsage
+            setVisibleOrGone(chat.usedTokens > 0 || session.model?.contextChoices?.isNotEmpty() == true)
+        }
+        messages.findViewById<View>(R.id.compacted)?.let(messages::removeView)
+        if (chat.summary.isEmpty()) return
+        val divider = layoutInflater.inflate(R.layout.compacted, messages, false)
+        divider.id = R.id.compacted
+        divider.setOnClickListener {
+            showDialog(AlertDialog.Builder(this).setTitle(R.string.summary_title).setMessage(chat.summary).setPositiveButton(android.R.string.ok, null).create())
+        }
+        val next = chat.messages.getOrNull(chat.summarized)?.let(rows::get)
+        messages.addView(divider, if (next != null) messages.indexOfChild(next) else messages.childCount)
+    }
+
+    private fun showContext() {
+        val used = session.chat.usedTokens.coerceAtMost(session.contextTokens)
+        val sheet = Sheet(this, getString(R.string.context_title))
+        sheet.empty(
+            "已用 $used / ${session.contextTokens} token（${(session.contextUsage * 100).toInt()}%）\n\n" +
+                "模型一次只能记住这么多内容。到 ${(Compaction.THRESHOLD * 100).toInt()}%，或剩下的位置不够写回答时，会自动把前面的对话压缩成摘要，聊天记录不会删除。"
+        )
+        val choices = session.model?.contextChoices.orEmpty()
+        choices.forEach { tokens ->
+            sheet.row(
+                title = "${tokens / 1024}K" + if (tokens == choices.first()) "（推荐）" else "",
+                detail = when (tokens) {
+                    4096 -> "约 4 千字，用 CPU，最省内存"
+                    8192 -> "约 8 千字，用 GPU，读满约 7 秒"
+                    16384 -> "约 1.6 万字，用 GPU，读满约 20 秒"
+                    else -> "约 3 万字，用 GPU，读满约 80 秒，多占 3 GB 内存"
+                },
+                selected = tokens == session.contextTokens,
+                onDelete = null,
+                onClick = { session.chooseContext(tokens) },
+            )
+        }
+        sheet.action(getString(R.string.compact_now), session.canCompact) { session.compact() }
+        showDialog(sheet)
     }
 
     override fun onDraftChanged() {
@@ -285,6 +333,7 @@ class MainActivity : Activity(), ChatSession.Listener {
             val question = session.chat.messages.getOrNull(session.chat.messages.indexOf(message) - 1)
             when {
                 message.done -> reply.showPlaceholder("（没有回复内容）")
+                session.compacting -> reply.showWaiting("正在压缩前面的对话")
                 question?.image != null -> reply.showWaiting("正在看图")
                 question?.audio != null -> reply.showWaiting("正在听")
                 else -> reply.showWaiting("正在思考")
@@ -360,7 +409,7 @@ class MainActivity : Activity(), ChatSession.Listener {
         findViewById<View>(R.id.suggestions)
             .setVisibleOrGone(fresh && input.text.isBlank() && session.draft == null && session.recording == null)
 
-        val generating = session.phase is Phase.Generating
+        val generating = session.phase is Phase.Generating || session.phase is Phase.Compacting
         send.setImageResource(if (generating) R.drawable.ic_stop else R.drawable.ic_send)
         send.contentDescription = getString(if (generating) R.string.stop else R.string.send)
         send.isEnabled = generating || (session.phase is Phase.Ready && (input.text.isNotBlank() || session.draft != null))

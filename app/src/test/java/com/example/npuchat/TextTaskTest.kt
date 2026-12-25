@@ -25,6 +25,12 @@ class TextTaskTest {
         assertFalse("会被当成波兰语", TextTask.POLISH.prompt("Nice weather").contains("polish", ignoreCase = true))
     }
 
+    @Test
+    fun summarizesShortTextInOneSentence() {
+        assertTrue("只写一句话" in TextTask.SUMMARIZE.prompt("运动会推迟到下周六。"))
+        assertTrue("最多三个" in TextTask.SUMMARIZE.prompt("运动会推迟到下周六。".repeat(30)))
+    }
+
     /** 原文、指令和同样长的译文要能一起放进上下文。 */
     @Test
     fun leavesRoomForTheResult() {

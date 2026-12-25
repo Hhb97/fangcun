@@ -29,6 +29,11 @@ class Chat(
     val messages: MutableList<Message> = mutableListOf(),
     var updatedAt: Long = System.currentTimeMillis(),
     var customTitle: String = "",
+    /** 前 [summarized] 条消息已经压缩成 [summary]，不再发给模型。 */
+    var summary: String = "",
+    var summarized: Int = 0,
+    /** 上下文已用的长度，还没有回复过时为 0。 */
+    var usedTokens: Int = 0,
 ) {
     /** 没有改过名时，用第一句话当标题。 */
     val title: String
@@ -85,6 +90,9 @@ class ChatStore(private val directory: File) {
         .put("id", chat.id)
         .put("updatedAt", chat.updatedAt)
         .put("title", chat.customTitle)
+        .put("summary", chat.summary)
+        .put("summarized", chat.summarized)
+        .put("usedTokens", chat.usedTokens)
         .put("messages", JSONArray(chat.messages.map {
             JSONObject().put("fromUser", it.fromUser).put("text", it.text).put("note", it.note).put("done", it.done)
                 .putOpt("image", it.image?.path)
@@ -109,6 +117,9 @@ class ChatStore(private val directory: File) {
             },
             updatedAt = json.getLong("updatedAt"),
             customTitle = json.optString("title"),
+            summary = json.optString("summary"),
+            summarized = json.optInt("summarized").coerceIn(0, messages.length()),
+            usedTokens = json.optInt("usedTokens"),
         )
     }
 

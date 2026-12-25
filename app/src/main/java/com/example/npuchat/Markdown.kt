@@ -9,7 +9,7 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 
-/** 只处理小模型常用的几种标记：代码块、标题、列表、粗体和行内代码。没写完的标记原样显示。 */
+/** 只处理小模型常用的几种标记：代码块、标题、列表、粗体、行内代码和简单的公式。没写完的标记原样显示。 */
 object Markdown {
     sealed interface Block {
         data class Text(val source: String) : Block
@@ -66,7 +66,7 @@ object Markdown {
     fun plain(source: String): String = parse(source).joinToString("\n") { block ->
         when (block) {
             is Block.Code -> "（代码略）"
-            is Block.Text -> block.source.lines().joinToString("\n") { line ->
+            is Block.Text -> Formula.readable(block.source).lines().joinToString("\n") { line ->
                 val content = heading.find(line)?.groupValues?.get(1) ?: bullet.find(line)?.groupValues?.get(2) ?: line
                 content.replace("**", "").replace("`", "")
             }
@@ -78,7 +78,7 @@ object Markdown {
     /** [measure] 返回文字的显示宽度，用来让列表项换行后与文字对齐。 */
     fun render(source: String, codeBackground: Int, measure: (String) -> Int): CharSequence {
         val out = SpannableStringBuilder()
-        source.lines().forEachIndexed { index, line ->
+        Formula.readable(source).lines().forEachIndexed { index, line ->
             if (index > 0) out.append('\n')
             val title = heading.find(line)
             val item = bullet.find(line)

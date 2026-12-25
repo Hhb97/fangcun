@@ -379,6 +379,13 @@
                     android:tooltipText="@string/record"
                     android:visibility="gone" />
 
+                <com.example.npuchat.ContextRing
+                    android:id="@+id/context"
+                    android:layout_width="40dp"
+                    android:layout_height="48dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:visibility="gone" />
+
                 <ImageButton
                     android:id="@+id/send"
                     android:layout_width="48dp"

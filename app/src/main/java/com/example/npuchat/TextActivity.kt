@@ -140,7 +140,7 @@ class TextActivity : Activity() {
         val source = source ?: return
         reply.showWaiting("正在${task.label}")
         request = engine.send(
-            "text", emptyList(), ChatEngine.Question(task.prompt(source)),
+            "text", "", emptyList(), ChatEngine.Question(task.prompt(source)),
             onText = { piece ->
                 runOnUiThread {
                     if (count != runCount) return@runOnUiThread

@@ -9,6 +9,8 @@
     <color name="on_accent">#FFFFFF</color>
     <color name="user_bubble">#F1F1F1</color>
     <color name="busy">#9A6700</color>
+    <color name="context_medium">#D9660A</color>
+    <color name="context_high">#D32F2F</color>
     <color name="error">#B3261E</color>
     <color name="code_background">#F4F4F4</color>
     <color name="code_keyword">#8B2FA8</color>

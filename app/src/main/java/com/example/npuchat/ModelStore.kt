@@ -13,21 +13,34 @@ import java.security.MessageDigest
 enum class Accelerator { NPU, GPU, CPU }
 
 /** 已导入的模型。能在哪种硬件上运行由文件名决定，这是 LiteRT 社区模型的命名惯例。 */
-data class Model(val file: File) {
+data class Model(val file: File, private val chosenContextTokens: Int? = null) {
     val fileName: String get() = file.name
     val name: String
-        get() = ModelStore.known.find { it.fileName == fileName }?.name ?: fileName.removeSuffix(ModelStore.EXTENSION).substringBefore('_').substringBefore(".mediatek")
+        get() = known?.name ?: fileName.removeSuffix(ModelStore.EXTENSION).substringBefore('_').substringBefore(".mediatek")
 
-    /** 带芯片型号的是 NPU 专用模型，其余是通用模型。 */
+    private val known: ModelStore.Known? get() = ModelStore.known.find { it.fileName == fileName }
+
+    /** 带芯片型号的是 NPU 专用模型，其余是通用模型。第一个是默认选择。 */
     val accelerators: List<Accelerator>
-        get() = if (ModelStore.chipOf(fileName) != null) listOf(Accelerator.NPU)
-        else listOf(Accelerator.GPU, Accelerator.CPU)
+        get() = when {
+            ModelStore.chipOf(fileName) != null -> listOf(Accelerator.NPU)
+            known?.preferCpu == true -> listOf(Accelerator.CPU, Accelerator.GPU)
+            else -> listOf(Accelerator.GPU, Accelerator.CPU)
+        }
 
-    /** 上下文长度。文件名里没有写明时按较小的值估计，只会早一点精简历史。 */
-    val contextTokens: Int
-        get() = ModelStore.known.find { it.fileName == fileName }?.contextTokens
-            ?: Regex("ekv(\\d+)").find(fileName)?.groupValues?.get(1)?.toInt()
-            ?: 1280
+    /** 确切知道的上下文长度，加载时按它分配。 */
+    val exactContextTokens: Int?
+        get() = chosenContextTokens?.takeIf { it in contextChoices } ?: known?.contextTokens ?: Regex("ekv(\\d+)").find(fileName)?.groupValues?.get(1)?.toInt()
+
+    /** 用户可以选的上下文长度。编译时就固定的模型没有选择。 */
+    val contextChoices: List<Int> get() = known?.contextChoices.orEmpty()
+
+    /** 不知道确切长度时按较小的值估计，只会早一点精简历史。 */
+    val contextTokens: Int get() = exactContextTokens ?: 1280
+
+    /** 为空表示不加重复惩罚。 */
+    val repetitionPenalty: Float? get() = known.let { if (it == null) 1.1f else it.repetitionPenalty }
+    val audioTokensPerSecond: Double get() = known?.audioTokensPerSecond ?: 25.0
 
     val supportsImages: Boolean get() = sections.contains("vision_encoder", ignoreCase = true)
     val supportsAudio: Boolean get() = sections.contains("audio_encoder", ignoreCase = true)
@@ -50,9 +63,19 @@ object ModelStore {
     private const val HEADER = "LITERTLM"
     private const val KEY_MODEL = "model"
     private const val KEY_ACCELERATOR = "accelerator"
+    private const val KEY_CONTEXT = "context:"
 
     /** 已知校验值的模型，导入时核对完整性。 */
-    class Known(val name: String, val fileName: String, val sha256: String, val contextTokens: Int)
+    class Known(
+        val name: String,
+        val fileName: String,
+        val sha256: String,
+        val contextTokens: Int,
+        val repetitionPenalty: Float? = 1.1f,
+        val audioTokensPerSecond: Double = 6.25,
+        val preferCpu: Boolean = false,
+        val contextChoices: List<Int> = emptyList(),
+    )
 
     /** 推荐的聊天模型。实测 1B 版写到数字时经常死循环，这个不会。 */
     val recommended = Known(
@@ -64,6 +87,17 @@ object ModelStore {
     )
     val known = listOf(
         recommended,
+        // 实测 CPU 和 GPU 写得一样快，CPU 加载快得多，还少用 1.2 GB 内存；GPU 的优势是读长文字快
+        Known(
+            "Gemma 4 E2B",
+            "gemma-4-E2B-it.litertlm",
+            "3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415",
+            4096,
+            repetitionPenalty = null,
+            audioTokensPerSecond = 25.0,
+            preferCpu = true,
+            contextChoices = listOf(4096, 8192, 16384, 32768),
+        ),
         Known(
             "Gemma 3 1B",
             "Gemma3-1B-IT_q4_ekv1280_mt6993.litertlm",
@@ -84,7 +118,12 @@ object ModelStore {
 
     fun list(context: Context): List<Model> =
         context.filesDir.listFiles { file -> file.name.endsWith(EXTENSION) }.orEmpty()
-            .sortedBy { it.name.lowercase() }.map(::Model)
+            .sortedBy { it.name.lowercase() }
+            .map { Model(it, preferences(context).getString(KEY_CONTEXT + it.name, null)?.toIntOrNull()) }
+
+    /** 之后要重新读取 [list] 才会生效。 */
+    fun chooseContext(context: Context, model: Model, tokens: Int) =
+        preferences(context).edit().putString(KEY_CONTEXT + model.fileName, tokens.toString()).apply()
 
     /** 上次选择的模型和硬件；没选过时优先用 NPU 模型。一个模型都没有时为空。 */
     fun selected(context: Context): Pair<Model, Accelerator>? {

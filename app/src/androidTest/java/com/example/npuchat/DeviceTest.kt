@@ -28,6 +28,9 @@ import java.io.File
  * adb shell am instrument -w com.example.npuchat.test/com.example.npuchat.DeviceTest
  * 加上 `-e mode images` 只测图片提问，`-e mode voice` 只测语音提问，
  * `-e mode interactions` 只测侧栏、编辑、重试和滚动，`-e mode text` 只测划词处理，
+ * `-e mode compare` 用同一批问题比较所有已导入模型的速度、内存和回答，`-e mode sizes` 测每档会话长度的内存和等待时间，
+ * `-e model gemma-4` 只用文件名包含它的模型测图片、语音、划词和比较，
+ * `-e mode context` 只测上下文用量和自动压缩，
  * `-e mode ball` 只测悬浮球（要先允许悬浮窗权限），`-e mode loops` 比较各个 NPU 模型是否容易复读。
  */
 class DeviceTest : Instrumentation() {
@@ -38,10 +41,12 @@ class DeviceTest : Instrumentation() {
     private val created = mutableSetOf<String>()
     private var failures = 0
     private var mode = ""
+    private var only = ""
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         mode = arguments?.getString("mode").orEmpty()
+        only = arguments?.getString("model").orEmpty()
         start()
     }
 
@@ -61,12 +66,20 @@ class DeviceTest : Instrumentation() {
                 Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
             waitFor("界面启动") { ::activity.isInitialized }
+            if (only.isNotEmpty() && mode != "compare") {
+                ready()
+                val model = session.models.first { only in it.fileName }
+                if (session.model != model) switch(model, model.accelerators.first())
+            }
             when (mode) {
                 "loops" -> loops()
+                "compare" -> compare()
+                "sizes" -> sizes()
                 "images" -> images()
                 "voice" -> voice()
                 "interactions" -> interactions()
                 "text" -> text()
+                "context" -> context()
                 "ball" -> ball()
                 else -> run()
             }
@@ -332,6 +345,54 @@ class DeviceTest : Instrumentation() {
         ready()
     }
 
+    private fun context() {
+        ready()
+        ui { session.newChat() }
+        val ring = activity.findViewById<ContextRing>(R.id.context)
+        check("长度固定的模型，新对话不显示用量", ring.isShown == session.model!!.contextChoices.isNotEmpty())
+        ask("我叫小兰，在苏州做园林设计，请记住。")
+        val chat = session.chat
+        check("回复后显示用量（${chat.usedTokens} / ${session.contextTokens}）", ring.isShown && chat.usedTokens in 20..300)
+        shot("context_low")
+
+        val questions = listOf(
+            "详细介绍一下苏州园林的历史", "拙政园和留园各有什么特点？详细说说", "设计一个小庭院要注意哪些方面？详细列出来",
+            "推荐一些适合江南庭院的植物，并说明养护方法", "假山和水景怎么搭配？详细说说", "介绍几种常见的园林铺地做法", "园林里的亭子有哪些形式？", "怎么控制庭院改造的预算？详细说说",
+            "庭院的夜间照明怎么设计？详细说说", "雨水收集系统怎么做？详细说说", "给我一份庭院改造的时间计划", "小庭院怎么做到四季有景？详细说说",
+        )
+        var peak = 0.0
+        for (question in questions) {
+            type(question)
+            val start = SystemClock.elapsedRealtime()
+            waitFor("回答“$question”", 400_000) {
+                if (session.compacting && session.phase is Phase.Compacting) peak = maxOf(peak, session.contextUsage)
+                session.idle
+            }
+            val reply = chat.messages.last()
+            report("  $question：${reply.text.length} 字（${reply.note}），用量 ${chat.usedTokens}，共 ${SystemClock.elapsedRealtime() - start} 毫秒")
+            check("没有写到一半断掉", reply.note.startsWith("首字"))
+            if (chat.summary.isNotEmpty()) break
+        }
+        report("  摘要（前 ${chat.summarized} 条，共 ${chat.messages.size} 条）：${chat.summary.replace("\n", "⏎")}")
+        check("自动压缩了", chat.summary.isNotEmpty())
+        check("摘要记得用户是谁", "小兰" in chat.summary && "苏州" in chat.summary)
+        check("压缩后用量下降（$peak → ${session.contextUsage}）", session.contextUsage < 0.75)
+        check("聊天记录里有标记", activity.findViewById<View>(R.id.compacted) != null)
+        shot("context_compacted")
+        check("压缩后还记得开头说的", ask("我叫什么名字？在哪里做什么工作？").let { "小兰" in it && "苏州" in it && "园林" in it })
+
+        val before = chat.summarized
+        ui { session.compact() }
+        waitFor("手动压缩", 200_000) { session.idle }
+        check("可以手动压缩", chat.summarized > before && "小兰" in chat.summary)
+        click(R.id.context)
+        shot("context_sheet")
+        ui { (field("dialog") as android.app.Dialog).dismiss() }
+        SystemClock.sleep(500)
+        val stored = ChatStore(File(targetContext.filesDir, "chats")).loadAll().first { it.id == chat.id }
+        check("摘要已保存", stored.summary == chat.summary && stored.summarized == chat.summarized && stored.messages.size == chat.messages.size)
+    }
+
     /** 模拟的触摸直接交给悬浮球的视图，因为小米手机不允许从外面模拟点击。 */
     private fun ball() {
         ready()
@@ -480,7 +541,7 @@ class DeviceTest : Instrumentation() {
     private fun process(task: TextTask): String {
         val start = SystemClock.elapsedRealtime()
         ui { if (panel!!.task != task || !panel!!.running) task(task).performClick() }
-        waitFor("${task.label}完成") { !panel!!.running }
+        waitFor("${task.label}完成", 300_000) { !panel!!.running }
         val result = TextActivity::class.java.getDeclaredField("result").apply { isAccessible = true }.get(panel) as String
         report("  ${task.label}（${SystemClock.elapsedRealtime() - start} 毫秒）：${result.replace("\n", "⏎").take(300)}")
         check("正常完成", result.isNotEmpty() && !panel!!.findViewById<View>(R.id.problem).isShown)
@@ -626,6 +687,129 @@ class DeviceTest : Instrumentation() {
         file.delete()
     }
 
+    /** 每档上下文长度都写到快满，看内存、等待时间，以及还记不记得最前面的内容。 */
+    private fun sizes() {
+        ready()
+        val before = session.model!!
+        val hardware = session.accelerator
+        val model = session.models.first { it.contextChoices.isNotEmpty() }
+        val filler = "清晨的集市刚刚开张，卖菜的老人把新摘的青菜一把一把码整齐。街角的面馆飘出热气，赶路的人停下来要一碗面。"
+        try {
+            for (accelerator in model.accelerators) for (tokens in model.contextChoices) {
+                val name = "$accelerator ${tokens / 1024}K"
+                ui { session.select(session.models.first { it.fileName == model.fileName }, accelerator) }
+                waitFor("加载", 300_000) { session.phase !is Phase.Loading }
+                ui { session.chooseContext(tokens) }
+                waitFor("加载 $name", 300_000) { session.phase !is Phase.Loading }
+                if (session.accelerator != accelerator) {
+                    ui { session.select(session.model!!, accelerator) }
+                    waitFor("换到 $name", 300_000) { session.phase !is Phase.Loading }
+                }
+                ui { activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                if (session.phase !is Phase.Ready || session.contextTokens != tokens) {
+                    check("$name 加载成功：${session.phase}", false)
+                    continue
+                }
+                val loadMs = (session.phase as Phase.Ready).loadMs
+                // 估计偏高，实际能放得下
+                val text = StringBuilder("请记住暗号：蓝鲸三十七。\n")
+                var day = 1
+                while (text.length < tokens - 1500) text.append("第${day++}天，").append(filler)
+                val start = SystemClock.elapsedRealtime()
+                val run = generate("size$tokens$accelerator", "$text\n\n最前面让你记住的暗号是什么？只回答暗号。", 600)
+                val memory = Debug.MemoryInfo().also(Debug::getMemoryInfo)
+                report("@@ $name | 加载 $loadMs 毫秒 | ${text.length} 字，首字 ${run.firstMs} 毫秒，共 ${SystemClock.elapsedRealtime() - start} 毫秒 | 内存 ${memory.totalPss / 1024} MB，系统可用 " +
+                    "${File("/proc/meminfo").readLines().first { it.startsWith("MemAvailable") }.filter(Char::isDigit).toLong() / 1024} MB | ${run.end} | ${run.text.trim().take(60)}")
+                check("$name 记得最前面的内容", run.end == "Done" && "蓝鲸" in run.text)
+            }
+        } finally {
+            ui { session.select(before, hardware) }
+            waitFor("恢复原来的模型", 300_000) { session.phase !is Phase.Loading }
+        }
+    }
+
+    private class Run(val end: String, val text: String, val firstMs: Long, val tokensPerSecond: Double)
+
+    /** 每个模型、每种硬件都测速度；质量与硬件关系不大，每个模型只在第一种能用的硬件上测。 */
+    private fun compare() {
+        ready()
+        val model = session.model!!
+        val accelerator = session.accelerator
+        val passage = "清晨的集市刚刚开张，卖菜的老人把新摘的青菜一把一把码整齐，水珠还挂在叶子上。街角的面馆飘出热气，赶路的人停下来要一碗面，边吃边看手里的报纸。" +
+            "河边有几个孩子在放风筝，线越放越长，风筝慢慢变成天上的一个小点。中午的太阳很好，修车的师傅坐在树下打盹，旁边的收音机还在播评书。" +
+            "傍晚下了一阵小雨，青石板路上映出灯笼的影子，行人都放慢了脚步。"
+        try {
+            for (candidate in session.models.filter { only in it.fileName }) {
+                var judged = false
+                for (hardware in candidate.accelerators) {
+                    val name = "${candidate.name} $hardware"
+                    ui { session.select(candidate, hardware) }
+                    waitFor("加载 $name", 300_000) { session.phase !is Phase.Loading }
+                    val phase = session.phase
+                    if (phase !is Phase.Ready) {
+                        report("@@ $name | 加载失败 | $phase")
+                        continue
+                    }
+                    ui { activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                    report("@@ $name | 加载 ${phase.loadMs} 毫秒")
+                    generate("warm", "你好")
+                    for (round in 1..3) {
+                        val short = generate("short$round", "写一篇关于环保的短文，三百字左右")
+                        val long = generate("long$round", TextTask.SUMMARIZE.prompt(passage.repeat(4)))
+                        report("@@ $name | 短问题首字 ${short.firstMs} 毫秒，%.1f 字段/秒 | 长文首字 ${long.firstMs} 毫秒，%.1f 字段/秒".format(short.tokensPerSecond, long.tokensPerSecond))
+                    }
+                    val memory = Debug.MemoryInfo().also(Debug::getMemoryInfo)
+                    report("@@ $name | 应用内存 ${memory.totalPss / 1024} MB，其中图形 ${memory.getMemoryStat("summary.graphics").toInt() / 1024} MB，系统可用 " +
+                        File("/proc/meminfo").readLines().first { it.startsWith("MemAvailable") }.filter(Char::isDigit).toLong() / 1024 + " MB")
+                    if (judged) continue
+                    judged = true
+                    (loopQuestions + judgeQuestions).forEachIndexed { index, question ->
+                        val run = generate("q$index", question)
+                        report("@@ $name | Q$index | ${run.end} | ${verdict(run.end, run.text)} | " + run.text.trim().replace("\n", "⏎"))
+                    }
+                }
+            }
+        } finally {
+            ui { session.select(model, accelerator) }
+            waitFor("恢复原来的模型", 300_000) { session.phase !is Phase.Loading }
+        }
+    }
+
+    private val judgeQuestions = listOf(
+        TextTask.TRANSLATE.prompt("The board postponed the vote after two members raised concerns about the budget, but the chair insisted that the project would still break ground this spring."),
+        TextTask.TRANSLATE.prompt("这事儿说大不大，说小不小，你先别急着答应，等我回来咱们当面商量。"),
+        TextTask.POLISH.prompt("因为昨天下雨的原因，所以导致我们的活动被取消掉了，大家都感到非常的失望，希望下次能有机会可以再举办。"),
+        "小明比小红高，小红比小刚高，小刚比小丽高。谁第二高？只回答名字。",
+        "一件衣服原价 200 元，先涨价 20%，再打八折，现在多少钱？",
+        "《红楼梦》的作者是谁？贾宝玉和林黛玉是什么关系？",
+        "用一句话解释为什么天空是蓝色的，要让五岁的孩子能听懂。",
+        "把下面的内容整理成 JSON，只输出 JSON：张三，28 岁，住在上海，喜欢爬山和摄影。",
+    )
+
+    private fun generate(id: String, question: String, timeoutSeconds: Long = 180): Run {
+        val engine = ChatSession::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(session) as ChatEngine
+        val text = StringBuffer()
+        val done = java.util.concurrent.CompletableFuture<ChatEngine.End>()
+        val start = SystemClock.elapsedRealtime()
+        var first = 0L
+        var last = 0L
+        var pieces = 0
+        var enough = false
+        lateinit var request: ChatEngine.Request
+        request = engine.send("compare-$id", "", emptyList(), ChatEngine.Question(question), onText = {
+            last = SystemClock.elapsedRealtime()
+            if (pieces++ == 0) first = last
+            text.append(it)
+            if (!enough && text.length > 700) {
+                enough = true
+                request.cancel()
+            }
+        }, onEnd = { done.complete(it) })
+        val end = done.get(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+        val label = if (enough) "够长" else end.javaClass.simpleName + ((end as? ChatEngine.End.Failed)?.error?.message ?: "")
+        return Run(label, text.toString(), first - start, if (last > first) (pieces - 1) * 1000.0 / (last - first) else 0.0)
+    }
+
     /** 每个 NPU 模型回答同一批问题。历史对话里的提问也会测，但只报告结论，不输出内容。 */
     private fun loops() {
         ready()
@@ -659,7 +843,7 @@ class DeviceTest : Instrumentation() {
         val done = java.util.concurrent.CompletableFuture<ChatEngine.End>()
         var enough = false
         lateinit var request: ChatEngine.Request
-        request = engine.send(id, emptyList(), ChatEngine.Question(question), onText = {
+        request = engine.send(id, "", emptyList(), ChatEngine.Question(question), onText = {
             text.append(it)
             if (!enough && text.length > 900) {
                 enough = true
@@ -734,8 +918,8 @@ class DeviceTest : Instrumentation() {
 
     private fun ready() = waitFor("就绪") { session.idle }
 
-    private fun waitFor(what: String, condition: () -> Boolean) {
-        val end = SystemClock.elapsedRealtime() + 90_000
+    private fun waitFor(what: String, timeoutMs: Long = 90_000, condition: () -> Boolean) {
+        val end = SystemClock.elapsedRealtime() + timeoutMs
         while (SystemClock.elapsedRealtime() < end) {
             var met = false
             ui { met = condition() }

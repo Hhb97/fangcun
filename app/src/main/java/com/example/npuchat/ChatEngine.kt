@@ -39,7 +39,8 @@ class ChatEngine private constructor(context: Context) {
     data class Turn(val question: Question, val answer: String)
 
     sealed interface End {
-        data class Done(val stats: Stats?) : End
+        /** [usedTokens] 是这轮结束后上下文已用的长度。 */
+        data class Done(val stats: Stats?, val usedTokens: Int) : End
         data object ContextFull : End
         data object Stopped : End
 
@@ -70,6 +71,8 @@ class ChatEngine private constructor(context: Context) {
     private var contextTokens = 0
     private var supportsImages = false
     private var supportsAudio = false
+    private var audioTokensPerSecond = 0.0
+    private var repetitionPenalty: RepetitionPenaltyConfig? = null
 
     /** [conversation] 对应的对话；为空表示它的状态不可靠，下次要用文字记录重建。 */
     @Volatile
@@ -98,13 +101,17 @@ class ChatEngine private constructor(context: Context) {
                     val vision = if (model.supportsImages) Backend.CPU() else null
                     val audio = if (model.supportsAudio) Backend.CPU() else null
                     val created = Engine(
-                        EngineConfig(model.file.path, backend, vision, audio, cacheDir = cacheDir)
+                        EngineConfig(model.file.path, backend, vision, audio, maxNumTokens = model.exactContextTokens, cacheDir = cacheDir)
                     )
                     engine = created
                     created.initialize()
                     contextTokens = model.contextTokens
                     supportsImages = model.supportsImages
                     supportsAudio = model.supportsAudio
+                    audioTokensPerSecond = model.audioTokensPerSecond
+                    // NPU 后端总是选概率最高的词，不加惩罚时 Gemma 3n 很容易复读。
+                    // 实测 1.05 到 1.1 效果正常，1.2 会破坏菜谱、列表这类本来就有重复的内容
+                    repetitionPenalty = model.repetitionPenalty?.let { RepetitionPenaltyConfig(repetitionPenalty = it, windowSize = 64) }
                     loaded = model to accelerator
                     elapsedMs(start)
                 }
@@ -117,9 +124,10 @@ class ChatEngine private constructor(context: Context) {
         }
     }
 
-    /** [history] 是这个对话之前的内容，换了对话或上下文快满时用它重建模型的记忆。 */
+    /** [summary] 和 [history] 是这个对话之前的内容，换了对话或上下文快满时用它们重建模型的记忆。 */
     fun send(
         chatId: String,
+        summary: String,
         history: List<Turn>,
         question: Question,
         onText: (String) -> Unit,
@@ -130,7 +138,7 @@ class ChatEngine private constructor(context: Context) {
             lock.withLock {
                 val end = try {
                     if (request.cancelled) return@withLock onEnd(End.Stopped)
-                    val chat = conversationFor(chatId, history, question)
+                    val chat = conversationFor(chatId, summary, history, question)
                     running = request
                     if (request.cancelled) End.Stopped else generate(chat, question, onText)
                 } catch (e: CancellationException) {
@@ -148,9 +156,9 @@ class ChatEngine private constructor(context: Context) {
         return request
     }
 
-    private fun conversationFor(chatId: String, history: List<Turn>, question: Question): Conversation {
+    private fun conversationFor(chatId: String, summary: String, history: List<Turn>, question: Question): Conversation {
         val engine = checkNotNull(engine) { "模型未加载" }
-        val needed = estimateTokens(question) + contextTokens / 4
+        val needed = estimateTokens(question, audioTokensPerSecond) + replyRoom(contextTokens)
         require(needed < contextTokens) { "这条消息太长，请缩短后再发" }
 
         conversation?.let { open ->
@@ -158,17 +166,20 @@ class ChatEngine private constructor(context: Context) {
             if (openChat == chatId && used + needed <= contextTokens) return open
         }
 
-        // 只留最近的内容，并留出余量，避免下一轮又要重建
-        var budget = (contextTokens - needed) * 6 / 10
+        // 正常情况下已经压缩过，放得下。万一放不下，就只留最近的内容
+        var budget = contextTokens - needed - Compaction.estimateTokens(summary)
         val recent = history.takeLastWhile { turn ->
-            budget -= estimateTokens(turn.question) + estimateTokens(Question(turn.answer))
+            budget -= estimateTokens(turn.question, audioTokensPerSecond) + estimateTokens(Question(turn.answer))
             budget >= 0
         }
         Log.i(TAG, "Rebuilding conversation with ${recent.size} of ${history.size} turns")
         openChat = null
         conversation?.close()
         conversation = null
-        val initial = recent.flatMap { listOf(ModelMessage.user(contents(it.question)), ModelMessage.model(it.answer)) }
+        val opening = if (summary.isEmpty()) emptyList() else Compaction.opening(summary).let { (question, answer) ->
+            listOf(ModelMessage.user(question), ModelMessage.model(answer))
+        }
+        val initial = opening + recent.flatMap { listOf(ModelMessage.user(contents(it.question)), ModelMessage.model(it.answer)) }
         return engine.createConversation(ConversationConfig(initialMessages = initial)).also {
             conversation = it
             openChat = chatId
@@ -218,7 +229,10 @@ class ChatEngine private constructor(context: Context) {
         if (contextFull) return End.ContextFull
         // 流式输出基本是一个 token 一段，所以速度是近似值
         val seconds = (lastAt - firstAt) / 1e9
-        return End.Done(if (pieces > 1 && seconds > 0) Stats(firstMs, (pieces - 1) / seconds) else null)
+        return End.Done(
+            if (pieces > 1 && seconds > 0) Stats(firstMs, (pieces - 1) / seconds) else null,
+            runCatching { chat.getTokenCount() }.getOrDefault(0),
+        )
     }
 
     /** 对话内容被改过，下次按新的文字记录重建。 */
@@ -269,12 +283,6 @@ class ChatEngine private constructor(context: Context) {
             return engine
         }
 
-        /**
-         * NPU 后端总是选概率最高的词，不加惩罚时这个小模型很容易复读。
-         * 实测 1.05 到 1.1 效果正常，1.2 会破坏菜谱、列表这类本来就有重复的内容。
-         */
-        private val repetitionPenalty = RepetitionPenaltyConfig(repetitionPenalty = 1.1f, windowSize = 64)
-
         /** 结尾 48 个字符是否由同一小段（最多 12 个字符）反复组成。不含文字的分隔线不算。 */
         private fun isLooping(text: CharSequence): Boolean {
             if (text.length < 48) return false
@@ -283,14 +291,16 @@ class ChatEngine private constructor(context: Context) {
             return (1..12).any { period -> (period until tail.length).all { tail[it] == tail[it - period] } }
         }
 
-        /** 粗略偏高的估计：汉字约一个 token，英文约 2.5 个字符一个 token，每条消息另加格式标记。 */
-        fun estimateTokens(question: Question) =
-            ceil(question.text.sumOf { if (it.code < 0x80) 0.4 else 1.0 }).toInt() + 8 +
-                (if (question.image != null) IMAGE_TOKENS else 0) +
-                (question.audio?.let { ceil(Recorder.durationMs(it) / 1000.0 * AUDIO_TOKENS_PER_SECOND).toInt() + 8 } ?: 0)
+        /** 少于这么多位置就不回答。聊天时会按 [Compaction.replyRoom] 提前压缩，留得更多。 */
+        private fun replyRoom(contextTokens: Int) = minOf(contextTokens / 4, 1024)
 
-        /** 每张图固定 256 个 token，另加首尾标记。 */
-        private const val IMAGE_TOKENS = 264
-        private const val AUDIO_TOKENS_PER_SECOND = 6.25
+        /** 每条消息另加格式标记。 */
+        fun estimateTokens(question: Question, audioTokensPerSecond: Double = 25.0) =
+            Compaction.estimateTokens(question.text) + 8 +
+                (if (question.image != null) IMAGE_TOKENS else 0) +
+                (question.audio?.let { ceil(Recorder.durationMs(it) / 1000.0 * audioTokensPerSecond).toInt() + 8 } ?: 0)
+
+        /** 每张图 Gemma 3n 固定 256 个 token，Gemma 4 最多 280 个，另加首尾标记。 */
+        private const val IMAGE_TOKENS = 288
     }
 }

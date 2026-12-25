@@ -1,6 +1,6 @@
 # 方寸
 
-在手机 NPU 上离线运行大模型的 Android 聊天应用。用 [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) 和联发科 NeuroPilot 运行 Gemma 3n E2B，不联网，内容只留在手机上。
+在手机 NPU 上离线运行大模型的 Android 聊天应用。用 [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) 和联发科 NeuroPilot 运行 Gemma 3n E2B，也可以用 CPU 或 GPU 运行 Gemma 4 E2B。不联网，内容只留在手机上。
 
 目前只在天机 9500（MT6993）、Android 17 上测试过。
 
@@ -11,15 +11,28 @@
 - 划词处理：在别的应用里选中或复制文字，直接翻译、总结或润色，见[下文](#划词处理)
 - 编辑上一个问题重新回答，朗读或分享回复
 - 导入多个 `.litertlm` 模型并切换；通用模型可以选 GPU 或 CPU 运行
-- 对话超出上下文长度时，自动保留最近的内容继续
+- 显示上下文用量，快满时自动把前面的对话压缩成摘要，聊天记录不会删除
 - 检测到模型陷入重复时自动停止
 
 ## 下载安装
 
-1. 在 [Releases](https://github.com/Hhb97/fangcun/releases/latest) 下载 `fangcun-1.1.1.apk`（21 MB），在手机上打开安装。系统提示来源未知时，允许浏览器或文件管理器安装应用。
+1. 在 [Releases](https://github.com/Hhb97/fangcun/releases/latest) 下载 `fangcun-1.2.0.apk`（21 MB），在手机上打开安装。系统提示来源未知时，允许浏览器或文件管理器安装应用。
 2. 下载模型。安装包不包含模型，要先在 Hugging Face 登录并同意 Gemma 使用条款，再下载这个文件（4.33 GB）：
    [`gemma-3n-E2B-it-int4.mediatek.mt6993.litertlm`](https://huggingface.co/google/gemma-3n-E2B-it-litert-lm)
 3. 把模型文件放到手机的 Download 文件夹，打开应用，点“选择模型文件”导入。加载完成后就可以离线使用。
+
+**选哪个模型**
+
+两个模型可以都导入，点顶部的模型名切换。下面是天机 9500 上的实测数据：
+
+| | Gemma 3n E2B（推荐） | Gemma 4 E2B |
+|---|---|---|
+| 文件 | 上面的 `mt6993` 专用版，4.33 GB | [`gemma-4-E2B-it.litertlm`](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm)，2.48 GB，不用登录 |
+| 运行硬件 | NPU | CPU，会话长度选 8K 以上时用 GPU |
+| 生成速度 | 约 18 token/秒 | 约 12 token/秒 |
+| 会话长度 | 固定 2K | 4K、8K、16K、32K 可选 |
+| 内存占用（只聊文字） | 约 3.5 GB | 约 1.4 GB，32K 时约 5.4 GB |
+| 更适合 | 日常聊天、翻译、润色 | 计算推理、长对话、长文字 |
 
 **手机要求**
 
@@ -29,7 +42,7 @@
 
 应用没有联网权限，只在语音提问时使用麦克风，只有打开悬浮球时才需要悬浮窗权限。卸载应用会同时删除模型和对话。
 
-安装包的 SHA-256：`80304964220a3d950fa3bf5b266d9f106d4732b126290164acad710af2969a52`
+安装包的 SHA-256：`f7415226251ad996139302e4d2ef32570dd4c27272dcae9c5d5b58e79c75ddb7`
 
 文件名里带芯片型号的是 NPU 专用模型，只能在对应的芯片上运行。
 
@@ -51,8 +64,24 @@
 **说明**
 
 - 中文译成英文，其他语言译成简体中文。
-- 翻译和润色一次最多约 900 字，总结约 1400 字，太长时会提示。
+- 用 Gemma 3n E2B 时，翻译和润色一次最多约 900 字，总结约 1400 字，太长时会提示。用 Gemma 4 E2B 时可以更长，随会话长度增加。
 - 处理结果不保存到聊天记录。
+
+## 会话长度
+
+输入框右边的小圆环显示上下文用了多少，点一下可以查看用量、手动压缩，或者选择会话长度（只有 Gemma 4 E2B 可选）。
+
+用到 90%，或者剩下的位置不够写回答时，会自动压缩：模型把前面的对话写成摘要，最近的对话原样保留。摘要会漏掉细节，重要的内容最好重新说一遍。
+
+会话越长，重新打开旧对话或一次贴入长文字时等得越久。Gemma 4 E2B 在天机 9500 的 GPU 上实测：
+
+| 会话长度 | 读入 | 等待 | 内存占用 |
+|---|---|---|---|
+| 8K | 约 6700 字 | 7 秒 | 2.8 GB |
+| 16K | 约 1.5 万字 | 22 秒 | 3.7 GB |
+| 32K | 约 3.1 万字 | 79 秒 | 5.4 GB |
+
+第一次使用某个长度时，GPU 要先准备约 35 秒。
 
 ## 构建
 
@@ -78,16 +107,17 @@ $env:JAVA_TOOL_OPTIONS = "-Djdk.net.unixdomain.tmpdir=$env:USERPROFILE\.gradle"
 adb shell am instrument -w com.example.npuchat.test/com.example.npuchat.DeviceTest
 ```
 
-加上 `-e mode images`、`-e mode voice`、`-e mode interactions`、`-e mode text` 或 `-e mode ball` 只测图片、语音、界面交互、划词处理或悬浮球。小米手机不允许应用自己从后台打开界面，运行后要手动打开应用，测试才会开始。
+加上 `-e mode images`、`-e mode voice`、`-e mode interactions`、`-e mode text`、`-e mode ball` 或 `-e mode context` 只测图片、语音、界面交互、划词处理、悬浮球或自动压缩。再加 `-e model gemma-4` 可以指定模型。小米手机不允许应用自己从后台打开界面，运行后要手动打开应用，测试才会开始。
 
 ## 实现说明
 
 - **版本要配套**：LiteRT-LM 0.21.0 基于 LiteRT 2.5.0，升级时要和 NPU 运行时一起换。
+- **不同模型用不同参数**：Gemma 3n 要加重复惩罚，否则容易复读；Gemma 4 加了之后中文里会冒出别的文字，所以不加。设置在 [`ModelStore.kt`](app/src/main/java/com/example/npuchat/ModelStore.kt)。
 - **上下文是 2048**：E2B 的 NPU 版编译时固定为这个长度，填得更大不会报错，但长文字会处理到一半中断。
 - **不自动回退**：选了 NPU 就只用 NPU，加载失败会直接报错，不会悄悄换成 CPU。
 - **图片和语音编码在 CPU 上运行**：实测比 NPU 快，也更省内存。生成回答仍在 NPU 上。
 - **整个应用只加载一份模型**：聊天页和划词面板共用。面板关闭几秒后卸载，聊天页退到后台一分钟后卸载，回来时重新加载。
-- **重复惩罚设为 1.1**：NPU 后端默认总是选概率最高的词，容易复读。
+- **Gemma 3n 的重复惩罚设为 1.1**：NPU 后端默认总是选概率最高的词，容易复读。
 
 依据见 [`ChatEngine.kt`](app/src/main/java/com/example/npuchat/ChatEngine.kt) 里的注释。
 

@@ -20,6 +20,9 @@ class ChatSession(private val context: Context) {
         data class LoadFailed(val error: String) : Phase
         data class Ready(val loadMs: Long? = null) : Phase
         data object Generating : Phase
+
+        /** 回复完以后，把前面的对话写成摘要。 */
+        data object Compacting : Phase
     }
 
     interface Listener {
@@ -30,6 +33,8 @@ class ChatSession(private val context: Context) {
         fun onMessageChanged(message: Message)
         fun onDraftChanged()
         fun onRecordingChanged()
+        /** 上下文用量或摘要变了。 */
+        fun onContextChanged()
         fun onError(title: String, detail: String)
     }
 
@@ -84,6 +89,10 @@ class ChatSession(private val context: Context) {
     private var active: Message? = null
     private var request: ChatEngine.Request? = null
 
+    /** 正在写摘要，可能是在回复之前，也可能在回复之后。 */
+    var compacting = false
+        private set
+
     /** 只递增，用来忽略已经过时的加载结果。 */
     private var loadCount = 0
 
@@ -113,7 +122,7 @@ class ChatSession(private val context: Context) {
 
     /** 按最近使用排序。 */
     val chats: List<Chat> get() = saved.sortedByDescending { it.updatedAt }
-    val idle get() = phase !is Phase.Importing && phase !is Phase.Loading && phase !is Phase.Generating
+    val idle get() = phase !is Phase.Importing && phase !is Phase.Loading && phase !is Phase.Generating && phase !is Phase.Compacting
 
     init {
         images.clearDrafts()
@@ -167,7 +176,7 @@ class ChatSession(private val context: Context) {
             }
             main.post {
                 refreshModels()
-                result.onSuccess { select(it, it.accelerators.first()) }.onFailure {
+                result.onSuccess { imported -> models.first { it.fileName == imported.fileName }.let { select(it, it.accelerators.first()) } }.onFailure {
                     phase = before
                     listener?.onError("没能导入模型", it.message ?: it.toString())
                 }
@@ -302,6 +311,11 @@ class ChatSession(private val context: Context) {
         if (index < 0) return null
         val question = chat.messages[index]
         chat.messages.subList(index, chat.messages.size).clear()
+        if (chat.summarized > index) {
+            chat.summary = ""
+            chat.summarized = 0
+        }
+        chat.usedTokens = estimate(chat)
         engine.forget()
         listener?.onChatChanged()
         return question
@@ -309,7 +323,10 @@ class ChatSession(private val context: Context) {
 
     private fun ask(text: String, image: File?, audio: File?) {
         val chat = chat
-        val history = turns(chat)
+        val question = ChatEngine.Question(text, image, audio)
+        val room = contextTokens - Compaction.replyRoom(contextTokens) - tokens(question)
+        val crowded = maxOf(chat.usedTokens, if (chat.usedTokens == 0) estimate(chat) else 0) > room
+        val earlier = turns(chat)
         val reply = Message(fromUser = false)
         active = reply
         add(chat, Message(fromUser = true, text = text, image = image, audio = audio))
@@ -317,8 +334,17 @@ class ChatSession(private val context: Context) {
         if (saved.none { it.id == chat.id }) saved += chat
         save(chat)
         phase = Phase.Generating
+        // 剩下的位置不够写回答时，先压缩再回答
+        if (crowded && room > 0) compact(chat, earlier) { stopped ->
+            if (stopped) finish(chat, reply, ChatEngine.End.Stopped) else answer(chat, question, reply)
+        }
+        else answer(chat, question, reply)
+    }
+
+    private fun answer(chat: Chat, question: ChatEngine.Question, reply: Message) {
+        // 这时 chat 里已经有刚提的问题和空的回复，turns 会略过没有回复的问题
         request = engine.send(
-            chat.id, history, ChatEngine.Question(text, image, audio),
+            chat.id, chat.summary, turns(chat).map { it.second }, question,
             onText = { piece ->
                 main.post {
                     reply.text += piece
@@ -343,7 +369,7 @@ class ChatSession(private val context: Context) {
 
     /** 离开正在生成的对话：停止生成，已有的内容照常保存，界面立刻可用。 */
     private fun interrupt() {
-        if (active == null) return
+        if (active == null && phase !is Phase.Compacting) return
         active = null
         stop()
         phase = Phase.Ready()
@@ -360,19 +386,97 @@ class ChatSession(private val context: Context) {
             ChatEngine.End.ContextFull -> "回复达到长度上限，发“继续”可以接着说"
             is ChatEngine.End.Failed -> "生成失败：${end.error.message}"
         }
+        chat.usedTokens = when (end) {
+            is ChatEngine.End.Done -> end.usedTokens
+            ChatEngine.End.ContextFull -> contextTokens
+            else -> estimate(chat)
+        }
         changed(chat, reply)
         // 对话可能在停止期间被删除
         if (saved.any { it.id == chat.id }) save(chat)
-        if (reply === active) {
-            active = null
-            phase = Phase.Ready()
-        }
+        if (reply !== active) return
+        active = null
+        listener?.onContextChanged()
+        if (contextUsage >= Compaction.THRESHOLD && end !is ChatEngine.End.Failed) compact() else phase = Phase.Ready()
     }
 
-    /** 没有得到回复的问题不算，否则模型会看到两条连续的提问。 */
-    private fun turns(chat: Chat): List<ChatEngine.Turn> = chat.messages.zipWithNext()
-        .filter { (question, answer) -> question.fromUser && !answer.fromUser && answer.text.isNotBlank() }
-        .map { (question, answer) -> ChatEngine.Turn(ChatEngine.Question(question.text, question.image, question.audio), answer.text) }
+    /** 没有得到回复的问题不算，否则模型会看到两条连续的提问。已经压缩的不算。前一项是问题的位置。 */
+    private fun turns(chat: Chat): List<Pair<Int, ChatEngine.Turn>> = (chat.summarized until chat.messages.size - 1).mapNotNull { index ->
+        val question = chat.messages[index]
+        val answer = chat.messages[index + 1]
+        if (!question.fromUser || answer.fromUser || answer.text.isBlank()) null
+        else index to ChatEngine.Turn(ChatEngine.Question(question.text, question.image, question.audio), answer.text)
+    }
+
+    // region 上下文
+
+    val contextTokens: Int get() = model?.contextTokens ?: 1
+
+    /** 0 到 1。 */
+    val contextUsage: Double get() = (chat.usedTokens.toDouble() / contextTokens).coerceIn(0.0, 1.0)
+
+    fun chooseContext(tokens: Int) {
+        val current = model ?: return
+        if (!idle || tokens == current.contextTokens) return
+        ModelStore.chooseContext(context, current, tokens)
+        refreshModels()
+        // 实测读 1.5 万字，CPU 要 143 秒，GPU 只要 22 秒；短的时候 CPU 更省内存，加载也快
+        val hardware = if (tokens > current.contextChoices.first()) Accelerator.GPU else current.accelerators.first()
+        models.find { it.fileName == current.fileName }?.let { select(it, hardware) }
+        listener?.onContextChanged()
+    }
+
+    val canCompact: Boolean get() = phase is Phase.Ready && turns(chat).isNotEmpty()
+
+    private fun tokens(question: ChatEngine.Question) =
+        ChatEngine.estimateTokens(question, model?.audioTokensPerSecond ?: 25.0)
+
+    private fun tokens(turn: ChatEngine.Turn) = tokens(turn.question) + tokens(ChatEngine.Question(turn.answer))
+
+    private fun estimate(chat: Chat) = Compaction.estimateTokens(chat.summary) + turns(chat).sumOf { tokens(it.second) }
+
+    /** 压缩当前的对话。 */
+    fun compact() {
+        val chat = chat
+        phase = Phase.Compacting
+        compact(chat, turns(chat)) { if (phase is Phase.Compacting && chat === this.chat) phase = Phase.Ready() }
+    }
+
+    /**
+     * 让模型把 [turns] 里较早的部分写成摘要，最近的原样保留。写不出来时保持原样，发送时会只留最近的内容。
+     * [then] 的参数表示是不是用户停止的。
+     */
+    private fun compact(chat: Chat, turns: List<Pair<Int, ChatEngine.Turn>>, then: (stopped: Boolean) -> Unit) {
+        val keep = Compaction.keepCount(turns.map { tokens(it.second) }, contextTokens / 4).coerceAtMost(turns.size - 1)
+        val old = turns.dropLast(keep.coerceAtLeast(0))
+        if (old.isEmpty()) return then(false)
+        val end = old.last().first + 2
+        val text = StringBuilder()
+        compacting = true
+        active?.let { changed(chat, it) }
+        request = engine.send(
+            "compact", "", emptyList(), ChatEngine.Question(Compaction.prompt(chat.summary, old.map { it.second }, contextTokens * 6 / 10)),
+            onText = { piece -> main.post { text.append(piece) } },
+            onEnd = { result ->
+                main.post {
+                    compacting = false
+                    val summary = text.trim().toString().take(minOf(contextTokens / 5, 800))
+                    val finished = result is ChatEngine.End.Done || result is ChatEngine.End.ContextFull
+                    if (finished && summary.isNotEmpty()) {
+                        chat.summary = summary
+                        chat.summarized = end
+                        chat.usedTokens = estimate(chat)
+                        if (saved.any { it.id == chat.id }) save(chat)
+                    }
+                    active?.let { changed(chat, it) }
+                    if (chat === this.chat) listener?.onContextChanged()
+                    then(result is ChatEngine.End.Stopped)
+                }
+            },
+        )
+    }
+
+    // endregion
 
     private fun add(chat: Chat, message: Message) {
         chat.messages += message
