@@ -30,7 +30,7 @@ import java.io.File
  * `-e mode interactions` 只测侧栏、编辑、重试和滚动，`-e mode text` 只测划词处理，
  * `-e mode compare` 用同一批问题比较所有已导入模型的速度、内存和回答，`-e mode sizes` 测每档会话长度的内存和等待时间，
  * `-e model gemma-4` 只用文件名包含它的模型测图片、语音、划词和比较，
- * `-e mode context` 只测上下文用量和自动压缩，
+ * `-e mode context` 只测上下文用量和自动压缩，`-e mode storage` 只测存储和旧数据导入，
  * `-e mode ball` 只测悬浮球（要先允许悬浮窗权限），`-e mode loops` 比较各个 NPU 模型是否容易复读。
  */
 class DeviceTest : Instrumentation() {
@@ -80,6 +80,7 @@ class DeviceTest : Instrumentation() {
                 "interactions" -> interactions()
                 "text" -> text()
                 "context" -> context()
+                "storage" -> storage()
                 "ball" -> ball()
                 else -> run()
             }
@@ -123,7 +124,7 @@ class DeviceTest : Instrumentation() {
         check("接着旧对话聊仍记得内容", "小明" in ask("请再说一遍我的名字"))
 
         SystemClock.sleep(500)
-        val stored = ChatStore(File(targetContext.filesDir, "chats")).loadAll().associateBy { it.id }
+        val stored = ChatStore.shared(targetContext).loadAll().associateBy { it.id }
         check("对话已写入存储", stored[first.id]?.messages?.size == 6 && stored[second.id]?.messages?.size == 2)
 
         type("写一篇很长的故事，至少一千字")
@@ -224,7 +225,7 @@ class DeviceTest : Instrumentation() {
         click(R.id.history_new)
         SystemClock.sleep(600)
         check("侧栏里可以开新对话", session.chat.messages.isEmpty())
-        val stored = ChatStore(File(targetContext.filesDir, "chats")).loadAll().first { it.id == chat.id }
+        val stored = ChatStore.shared(targetContext).loadAll().first { it.id == chat.id }
         check("改名和编辑结果已保存", stored.title == "小红的对话" && stored.messages.size == 4)
 
         ui { session.open(chat) }
@@ -345,6 +346,95 @@ class DeviceTest : Instrumentation() {
         ready()
     }
 
+    /** 用单独的数据库和目录，不碰真实的对话。 */
+    private fun storage() {
+        val name = "test_chats.db"
+        val legacy = File(targetContext.cacheDir, "test_legacy").apply { deleteRecursively(); mkdirs() }
+        targetContext.deleteDatabase(name)
+        fun open() = ChatStore(targetContext, name, legacy)
+        var store: ChatStore? = null
+        try {
+            val image = File(targetContext.cacheDir, "test_attachment.jpg").apply { writeText("x") }
+            File(legacy, "a.json").writeText(
+                """{"id":"a","updatedAt":2000,"title":"改过的名字","summary":"用户叫小明","summarized":2,"usedTokens":321,"messages":[
+                {"fromUser":true,"text":"我叫小明 100%_sure","note":"","done":true,"image":"${image.path}"},{"fromUser":false,"text":"你好","note":"首字 1 毫秒","done":true},
+                {"fromUser":true,"text":"继续","note":"","done":true},{"fromUser":false,"text":"写到一半","note":"","done":false}]}"""
+            )
+            // 1.0.0 的格式，没有后来加的字段
+            File(legacy, "b.json").writeText("""{"id":"b","updatedAt":3000,"messages":[{"fromUser":true,"text":"第一行\n第二行 Java","note":"","done":true}]}""")
+            File(legacy, "broken.json").writeText("{没写完")
+
+            store = open()
+            var chats = store.loadAll()
+            check("导入两个对话，跳过损坏的，按时间排序", chats.map { it.id } == listOf("b", "a"))
+            check("没点开时不读内容", chats.none { it.loaded })
+            check("标题正确", chats.map { it.title } == listOf("第一行", "改过的名字"))
+            val a = chats[1]
+            check("内容完整", a.messages.map { it.text } == listOf("我叫小明 100%_sure", "你好", "继续", "写到一半") && a.messages[0].image == image)
+            check("没写完的回复标为中断", a.messages[3].let { it.done && it.interrupted })
+            check("摘要等信息还在", a.summary == "用户叫小明" && a.summarized == 2 && a.usedTokens == 321)
+            check("旧文件保留", legacy.list()!!.size == 3)
+
+            check("能搜内容，不分大小写", store.search("java") == setOf("b") && store.search("你好") == setOf("a"))
+            check("能搜标题", store.search("改过") == setOf("a"))
+            check("特殊符号按原样搜", store.search("100%_") == setOf("a") && store.search("%") == setOf("a") && store.search("_x").isEmpty())
+
+            // 改名不需要读内容
+            chats[0].customTitle = "新名字"
+            store.save(chats[0])
+            check("改名后仍没有读内容", !chats[0].loaded)
+            // 模拟编辑最后一个问题，再边写边存
+            a.truncate(2)
+            val reply = Message(false, "回")
+            a.messages += listOf(Message(true, "新问题"), reply)
+            a.updatedAt = 4000
+            store.save(a)
+            reply.text = "回答完了"
+            reply.done = true
+            store.save(a)
+            store.flush()
+            store.close()
+
+            store = open()
+            chats = store.loadAll()
+            check("重新打开不会重复导入", chats.map { it.id } == listOf("a", "b"))
+            check("编辑和改名都已保存", chats[0].messages.map { it.text } == listOf("我叫小明 100%_sure", "你好", "新问题", "回答完了") &&
+                chats[1].title == "新名字" && chats[1].messages.size == 1)
+
+            store.delete(chats[0])
+            store.flush()
+            check("删除时连同图片和旧文件", store.loadAll().map { it.id } == listOf("b") && !image.exists() && !File(legacy, "a.json").exists())
+            check("其他旧文件不受影响", File(legacy, "b.json").exists())
+            check("删除后搜不到", store.search("新问题").isEmpty())
+
+            val many = (1..500).map { n ->
+                Chat(id = "m$n", updatedAt = 10_000L + n, messages = MutableList(40) { Message(it % 2 == 0, "第 $n 个对话第 $it 条，" + "春天来了花开了。".repeat(20), done = true) })
+            }
+            var start = SystemClock.elapsedRealtime()
+            many.forEach(store::save)
+            store.flush()
+            val writeMs = SystemClock.elapsedRealtime() - start
+            store.close()
+            start = SystemClock.elapsedRealtime()
+            store = open()
+            val listed = store.loadAll()
+            val listMs = SystemClock.elapsedRealtime() - start
+            start = SystemClock.elapsedRealtime()
+            val size = listed.first().messages.size
+            val openMs = SystemClock.elapsedRealtime() - start
+            start = SystemClock.elapsedRealtime()
+            val found = store.search("第 250 个对话第 39 条")
+            val searchMs = SystemClock.elapsedRealtime() - start
+            check("500 个对话、2 万条消息：写入 $writeMs 毫秒，启动读列表 $listMs 毫秒，点开 $openMs 毫秒，搜索 $searchMs 毫秒",
+                listed.size == 501 && size == 40 && found == setOf("m250") && listMs < 300 && searchMs < 500)
+        } finally {
+            runCatching { store?.flush(); store?.close() }
+            SystemClock.sleep(500)
+            targetContext.deleteDatabase(name)
+            legacy.deleteRecursively()
+        }
+    }
+
     private fun context() {
         ready()
         ui { session.newChat() }
@@ -389,7 +479,7 @@ class DeviceTest : Instrumentation() {
         shot("context_sheet")
         ui { (field("dialog") as android.app.Dialog).dismiss() }
         SystemClock.sleep(500)
-        val stored = ChatStore(File(targetContext.filesDir, "chats")).loadAll().first { it.id == chat.id }
+        val stored = ChatStore.shared(targetContext).loadAll().first { it.id == chat.id }
         check("摘要已保存", stored.summary == chat.summary && stored.summarized == chat.summarized && stored.messages.size == chat.messages.size)
     }
 
@@ -600,8 +690,7 @@ class DeviceTest : Instrumentation() {
         check("可以移除待发图片", session.draft == null)
 
         SystemClock.sleep(500)
-        val directory = File(targetContext.filesDir, "chats")
-        val images = ChatStore(directory).loadAll().first { it.id == chat.id }.messages.mapNotNull { it.image }
+        val images = ChatStore.shared(targetContext).loadAll().first { it.id == chat.id }.messages.mapNotNull { it.image }
         check("图片随对话保存", images.size == 2 && images.all { it.exists() })
         ui { session.delete(chat) }
         SystemClock.sleep(500)
@@ -651,7 +740,7 @@ class DeviceTest : Instrumentation() {
         }
 
         SystemClock.sleep(500)
-        val stored = ChatStore(File(targetContext.filesDir, "chats")).loadAll().first { it.id == chat.id }
+        val stored = ChatStore.shared(targetContext).loadAll().first { it.id == chat.id }
         val audio = stored.messages.mapNotNull { it.audio }
         check("语音随对话保存", audio.size == 3 && audio.all { it.exists() } && stored.title == "语音对话")
         ui { session.delete(chat) }

@@ -21,15 +21,13 @@ class ChatTest {
     }
 
     @Test
-    fun searchesTitleAndMessages() {
+    fun usesFirstMessageAsTitle() {
         val chat = Chat(messages = mutableListOf(Message(true, "怎么写 Java"), Message(false, "用冒泡排序", done = true)))
-        assertTrue(chat.matches(""))
-        assertTrue(chat.matches("java"))
-        assertTrue(chat.matches("冒泡"))
-        assertFalse(chat.matches("python"))
+        assertEquals("怎么写 Java", chat.title)
         chat.customTitle = "算法笔记"
         assertEquals("算法笔记", chat.title)
-        assertTrue(chat.matches("笔记"))
+        assertEquals("语音对话", Chat(messages = mutableListOf(Message(true, ""))).title)
+        assertEquals("", Chat().title)
     }
 
     @Test

@@ -59,7 +59,7 @@ class HistoryDrawer(private val activity: Activity, private val session: ChatSes
     private fun refresh() {
         list.removeAllViews()
         val query = search.text.toString().trim()
-        val chats = session.chats.filter { it.matches(query) }
+        val chats = session.search(query)
         if (chats.isEmpty()) {
             addLabel(if (query.isEmpty()) "还没有对话" else "没有找到“$query”")
             return

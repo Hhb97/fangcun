@@ -54,7 +54,7 @@ class ChatSession(private val context: Context) {
 
     private val main = Handler(Looper.getMainLooper())
     private val engine = ChatEngine.acquire(context)
-    private val store = ChatStore(File(context.filesDir, "chats"))
+    private val store = ChatStore.shared(context)
     private val images = ImageStore(context)
     private val preferences = context.getSharedPreferences("session", Context.MODE_PRIVATE)
     private val saved = store.loadAll().toMutableList()
@@ -122,6 +122,13 @@ class ChatSession(private val context: Context) {
 
     /** 按最近使用排序。 */
     val chats: List<Chat> get() = saved.sortedByDescending { it.updatedAt }
+
+    /** 标题或内容里包含 [query] 的对话。 */
+    fun search(query: String): List<Chat> {
+        if (query.isEmpty()) return chats
+        val found = store.search(query)
+        return chats.filter { it.id in found }
+    }
     val idle get() = phase !is Phase.Importing && phase !is Phase.Loading && phase !is Phase.Generating && phase !is Phase.Compacting
 
     init {
@@ -310,7 +317,7 @@ class ChatSession(private val context: Context) {
         val index = chat.messages.indexOfLast { it.fromUser }
         if (index < 0) return null
         val question = chat.messages[index]
-        chat.messages.subList(index, chat.messages.size).clear()
+        chat.truncate(index)
         if (chat.summarized > index) {
             chat.summary = ""
             chat.summarized = 0

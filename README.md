@@ -16,7 +16,7 @@
 
 ## 下载安装
 
-1. 在 [Releases](https://github.com/Hhb97/fangcun/releases/latest) 下载 `fangcun-1.2.0.apk`（21 MB），在手机上打开安装。系统提示来源未知时，允许浏览器或文件管理器安装应用。
+1. 在 [Releases](https://github.com/Hhb97/fangcun/releases/latest) 下载 `fangcun-1.2.1.apk`（21 MB），在手机上打开安装。系统提示来源未知时，允许浏览器或文件管理器安装应用。
 2. 下载模型。安装包不包含模型，要先在 Hugging Face 登录并同意 Gemma 使用条款，再下载这个文件（4.33 GB）：
    [`gemma-3n-E2B-it-int4.mediatek.mt6993.litertlm`](https://huggingface.co/google/gemma-3n-E2B-it-litert-lm)
 3. 把模型文件放到手机的 Download 文件夹，打开应用，点“选择模型文件”导入。加载完成后就可以离线使用。
@@ -42,7 +42,7 @@
 
 应用没有联网权限，只在语音提问时使用麦克风，只有打开悬浮球时才需要悬浮窗权限。卸载应用会同时删除模型和对话。
 
-安装包的 SHA-256：`f7415226251ad996139302e4d2ef32570dd4c27272dcae9c5d5b58e79c75ddb7`
+安装包的 SHA-256：`af8254930b6676251205522f66a7928df1c09a6ea4a72eedd0fa33fedfbb48c5`
 
 文件名里带芯片型号的是 NPU 专用模型，只能在对应的芯片上运行。
 
@@ -107,13 +107,14 @@ $env:JAVA_TOOL_OPTIONS = "-Djdk.net.unixdomain.tmpdir=$env:USERPROFILE\.gradle"
 adb shell am instrument -w com.example.npuchat.test/com.example.npuchat.DeviceTest
 ```
 
-加上 `-e mode images`、`-e mode voice`、`-e mode interactions`、`-e mode text`、`-e mode ball` 或 `-e mode context` 只测图片、语音、界面交互、划词处理、悬浮球或自动压缩。再加 `-e model gemma-4` 可以指定模型。小米手机不允许应用自己从后台打开界面，运行后要手动打开应用，测试才会开始。
+加上 `-e mode images`、`-e mode voice`、`-e mode interactions`、`-e mode text`、`-e mode ball`、`-e mode context` 或 `-e mode storage` 只测图片、语音、界面交互、划词处理、悬浮球、自动压缩或存储。再加 `-e model gemma-4` 可以指定模型。小米手机不允许应用自己从后台打开界面，运行后要手动打开应用，测试才会开始。
 
 ## 实现说明
 
 - **版本要配套**：LiteRT-LM 0.21.0 基于 LiteRT 2.5.0，升级时要和 NPU 运行时一起换。
 - **不同模型用不同参数**：Gemma 3n 要加重复惩罚，否则容易复读；Gemma 4 加了之后中文里会冒出别的文字，所以不加。设置在 [`ModelStore.kt`](app/src/main/java/com/example/npuchat/ModelStore.kt)。
 - **上下文是 2048**：E2B 的 NPU 版编译时固定为这个长度，填得更大不会报错，但长文字会处理到一半中断。
+- **对话存在 SQLite 里**：启动时只读标题，点开才读内容。1.2.0 及以前的 JSON 文件会在第一次打开时自动导入，原文件保留在应用私有目录；删除对话时会一起删掉。图片和语音仍是单独的文件。
 - **不自动回退**：选了 NPU 就只用 NPU，加载失败会直接报错，不会悄悄换成 CPU。
 - **图片和语音编码在 CPU 上运行**：实测比 NPU 快，也更省内存。生成回答仍在 NPU 上。
 - **整个应用只加载一份模型**：聊天页和划词面板共用。面板关闭几秒后卸载，聊天页退到后台一分钟后卸载，回来时重新加载。
