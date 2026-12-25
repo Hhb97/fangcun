@@ -13,13 +13,22 @@
 - 对话超出上下文长度时，自动保留最近的内容继续
 - 检测到模型陷入重复时自动停止
 
-## 安装模型
+## 下载安装
 
-仓库不包含模型。先在 Hugging Face 同意 Gemma 使用条款，再下载这个文件（4.33 GB）：
+1. 在 [Releases](https://github.com/Hhb97/fangcun/releases/latest) 下载 `fangcun-1.0.0.apk`（21 MB），在手机上打开安装。系统提示来源未知时，允许浏览器或文件管理器安装应用。
+2. 下载模型。安装包不包含模型，要先在 Hugging Face 登录并同意 Gemma 使用条款，再下载这个文件（4.33 GB）：
+   [`gemma-3n-E2B-it-int4.mediatek.mt6993.litertlm`](https://huggingface.co/google/gemma-3n-E2B-it-litert-lm)
+3. 把模型文件放到手机的 Download 文件夹，打开应用，点“选择模型文件”导入。加载完成后就可以离线使用。
 
-[`gemma-3n-E2B-it-int4.mediatek.mt6993.litertlm`](https://huggingface.co/google/gemma-3n-E2B-it-litert-lm)
+**手机要求**
 
-把文件放到手机的 Download 文件夹，打开应用后点“选择模型文件”导入。
+- 天机 9500（MT6993）。其他芯片不能用上面的模型，可以导入通用版 `.litertlm` 模型，用 GPU 或 CPU 运行。
+- Android 12 或更高版本，建议 16 GB 内存。只聊文字时占用约 3.5 GB，用过图片和语音后约 4.8 GB。
+- 至少 5 GB 空闲空间。导入时模型会复制到应用内，完成后可以删掉 Download 里的那份。
+
+应用没有联网权限，只在语音提问时使用麦克风。卸载应用会同时删除模型和对话。
+
+安装包的 SHA-256：`451c5ce98632dea684547ec06d3dede4985a7a959790b2b5b35603cff6f362bc`
 
 文件名里带芯片型号的是 NPU 专用模型，只能在对应的芯片上运行。
 
@@ -31,7 +40,7 @@
 ./gradlew :app:assembleDebug
 ```
 
-安装包在 `app/build/outputs/apk/debug/`。
+安装包在 `app/build/outputs/apk/debug/`。自己编译的版本签名不同，不能覆盖安装 Releases 里的版本，要先卸载。
 
 如果 Windows 上出现 `Unable to establish loopback connection`，是因为 `TEMP` 用了 `ABCDEF~1` 这样的短路径。先指定一个正常的目录：
 

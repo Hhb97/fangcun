@@ -12,9 +12,16 @@ android {
         minSdk = 31
         targetSdk = 34
         versionCode = 1
-        versionName = "1.0"
+        versionName = "1.0.0"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "com.example.npuchat.DeviceTest"
+    }
+
+    buildTypes {
+        release {
+            // 与调试版用同一个签名，两者可以互相覆盖安装，不丢数据
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     compileOptions {
