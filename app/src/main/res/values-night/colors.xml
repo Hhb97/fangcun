@@ -10,5 +10,10 @@
     <color name="user_bubble">#2B2B2B</color>
     <color name="busy">#E5B45A</color>
     <color name="error">#F2B8B5</color>
+    <color name="code_background">#1E1E1E</color>
+    <color name="code_keyword">#C99BF0</color>
+    <color name="code_string">#A3D39C</color>
+    <color name="code_comment">#9B9B9B</color>
+    <color name="code_number">#F0AE7C</color>
     <bool name="light_bars">false</bool>
 </resources>

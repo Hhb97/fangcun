@@ -5,13 +5,10 @@
     android:orientation="vertical"
     android:paddingTop="16dp">
 
-    <TextView
-        android:id="@+id/text"
+    <com.example.npuchat.ReplyView
+        android:id="@+id/reply"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:lineSpacingMultiplier="1.35"
-        android:textColor="@color/text"
-        android:textSize="16sp" />
+        android:layout_height="wrap_content" />
 
     <LinearLayout
         android:id="@+id/footer"

@@ -37,4 +37,5 @@ dependencies {
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
     implementation("com.google.ai.edge.litert:litert-npu-runtime-mediatek:2.5.0")
     implementation("androidx.core:core:1.13.1") // FileProvider，拍照时把文件交给相机
+    testImplementation("junit:junit:4.13.2")
 }

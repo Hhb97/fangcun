@@ -187,8 +187,8 @@ class MainActivity : Activity(), ChatSession.Listener {
 
     override fun onMessageChanged(message: Message) {
         val row = rows[message] ?: return
-        val text = row.findViewById<TextView>(R.id.text)
         if (message.fromUser) {
+            val text = row.findViewById<TextView>(R.id.text)
             text.text = message.text
             text.setVisibleOrGone(message.text.isNotEmpty())
             message.audio?.let { audio ->
@@ -208,18 +208,22 @@ class MainActivity : Activity(), ChatSession.Listener {
             }
             return
         }
-        text.text = when {
-            message.text.isNotBlank() -> Markdown.render(message.text)
-            message.done -> "（没有回复内容）"
-            else -> {
-                // 回复的前一条就是提问
-                val question = session.chat.messages.getOrNull(session.chat.messages.indexOf(message) - 1)
-                if (question?.image != null) "正在看图…" else if (question?.audio != null) "正在听…" else "正在思考…"
-            }
+        val reply = row.findViewById<ReplyView>(R.id.reply)
+        if (message.text.isNotBlank()) {
+            reply.show(message.text, message.done)
+        } else {
+            // 回复的前一条就是提问
+            val question = session.chat.messages.getOrNull(session.chat.messages.indexOf(message) - 1)
+            reply.showPlaceholder(
+                when {
+                    message.done -> "（没有回复内容）"
+                    question?.image != null -> "正在看图…"
+                    question?.audio != null -> "正在听…"
+                    else -> "正在思考…"
+                }
+            )
         }
-        text.setTextColor(getColor(if (message.text.isBlank()) R.color.muted else R.color.text))
         if (message.done) {
-            text.setTextIsSelectable(true)
             row.findViewById<View>(R.id.footer).setVisibleOrGone(true)
             row.findViewById<TextView>(R.id.note).text = message.note
             row.findViewById<View>(R.id.copy).setVisibleOrGone(message.text.isNotBlank())
