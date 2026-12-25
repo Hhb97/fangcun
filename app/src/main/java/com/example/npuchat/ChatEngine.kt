@@ -1,0 +1,251 @@
+package com.example.npuchat
+
+import android.content.Context
+import android.util.Log
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Contents
+import com.google.ai.edge.litertlm.Conversation
+import com.google.ai.edge.litertlm.ConversationConfig
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.Message as ModelMessage
+import com.google.ai.edge.litertlm.RepetitionPenaltyConfig
+import java.io.File
+import kotlin.math.ceil
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/**
+ * 只用指定的后端，不自动回退：加载成功就说明模型确实交给了它。
+ * 所有操作由 [lock] 串行，生成结束前不会关闭原生对象。回调都在后台线程。
+ */
+class ChatEngine(context: Context) {
+    data class Stats(val firstTokenMs: Long, val tokensPerSecond: Double)
+
+    data class Question(val text: String, val image: File? = null, val audio: File? = null)
+
+    /** 一问一答。 */
+    data class Turn(val question: Question, val answer: String)
+
+    sealed interface End {
+        data class Done(val stats: Stats?) : End
+        data object ContextFull : End
+        data object Stopped : End
+
+        /** 模型陷入循环，已主动停止。 */
+        data object Repeating : End
+        data class Failed(val error: Throwable) : End
+    }
+
+    private class Request {
+        @Volatile
+        var cancelled = false
+    }
+
+    private val nativeLibraryDir = context.applicationInfo.nativeLibraryDir
+    private val cacheDir = context.cacheDir.path
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Mutex()
+    private var engine: Engine? = null
+    private var contextTokens = 0
+    private var supportsImages = false
+    private var supportsAudio = false
+
+    /** [conversation] 对应的对话；为空表示它的状态不可靠，下次要用文字记录重建。 */
+    private var openChat: String? = null
+
+    @Volatile
+    private var conversation: Conversation? = null
+
+    @Volatile
+    private var current: Request? = null
+
+    fun load(model: Model, accelerator: Accelerator, onResult: (Result<Long>) -> Unit) {
+        stop()
+        scope.launch {
+            lock.withLock {
+                closeAll()
+                val start = System.nanoTime()
+                val result = runCatching {
+                    val backend = when (accelerator) {
+                        Accelerator.NPU -> Backend.NPU(nativeLibraryDir)
+                        Accelerator.GPU -> Backend.GPU()
+                        Accelerator.CPU -> Backend.CPU()
+                    }
+                    // 实测图像和语音编码在 CPU 上比 NPU 快，也更省内存；GPU 不支持。生成仍用 backend
+                    val vision = if (model.supportsImages) Backend.CPU() else null
+                    val audio = if (model.supportsAudio) Backend.CPU() else null
+                    val created = Engine(
+                        EngineConfig(model.file.path, backend, vision, audio, cacheDir = cacheDir)
+                    )
+                    engine = created
+                    created.initialize()
+                    contextTokens = model.contextTokens
+                    supportsImages = model.supportsImages
+                    supportsAudio = model.supportsAudio
+                    elapsedMs(start)
+                }
+                result.onFailure {
+                    Log.e(TAG, "Could not load ${model.fileName} on $accelerator", it)
+                    closeAll()
+                }
+                onResult(result)
+            }
+        }
+    }
+
+    /** [history] 是这个对话之前的内容，换了对话或上下文快满时用它重建模型的记忆。 */
+    fun send(
+        chatId: String,
+        history: List<Turn>,
+        question: Question,
+        onText: (String) -> Unit,
+        onEnd: (End) -> Unit,
+    ) {
+        val request = Request()
+        current = request
+        scope.launch {
+            lock.withLock {
+                val end = try {
+                    val chat = conversationFor(chatId, history, question)
+                    if (request.cancelled) End.Stopped else generate(chat, question, onText)
+                } catch (e: CancellationException) {
+                    End.Stopped
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Generation failed", e)
+                    End.Failed(e)
+                }
+                if (end !is End.Done) openChat = null
+                onEnd(end)
+            }
+        }
+    }
+
+    private fun conversationFor(chatId: String, history: List<Turn>, question: Question): Conversation {
+        val engine = checkNotNull(engine) { "模型未加载" }
+        val needed = estimateTokens(question) + contextTokens / 4
+        require(needed < contextTokens) { "这条消息太长，请缩短后再发" }
+
+        conversation?.let { open ->
+            val used = runCatching { open.getTokenCount() }.getOrDefault(contextTokens)
+            if (openChat == chatId && used + needed <= contextTokens) return open
+        }
+
+        // 只留最近的内容，并留出余量，避免下一轮又要重建
+        var budget = (contextTokens - needed) * 6 / 10
+        val recent = history.takeLastWhile { turn ->
+            budget -= estimateTokens(turn.question) + estimateTokens(Question(turn.answer))
+            budget >= 0
+        }
+        Log.i(TAG, "Rebuilding conversation with ${recent.size} of ${history.size} turns")
+        openChat = null
+        conversation?.close()
+        conversation = null
+        val initial = recent.flatMap { listOf(ModelMessage.user(contents(it.question)), ModelMessage.model(it.answer)) }
+        return engine.createConversation(ConversationConfig(initialMessages = initial)).also {
+            conversation = it
+            openChat = chatId
+        }
+    }
+
+    /** 换成了不能看图或听语音的模型时，至少让它知道这里有过图片或语音。 */
+    private fun contents(question: Question): Contents {
+        val parts = mutableListOf<Content>()
+        question.image?.let { parts += if (supportsImages) Content.ImageFile(it.path) else Content.Text("（一张图片）") }
+        question.audio?.let { parts += if (supportsAudio) Content.AudioFile(it.path) else Content.Text("（一段语音）") }
+        parts += Content.Text(question.text.ifEmpty { "请直接回应这段语音。" })
+        return Contents.of(parts)
+    }
+
+    private suspend fun generate(chat: Conversation, question: Question, onText: (String) -> Unit): End {
+        val start = System.nanoTime()
+        var firstMs = 0L
+        var firstAt = 0L
+        var lastAt = 0L
+        var pieces = 0
+        var contextFull = false
+        var repeating = false
+        val answer = StringBuilder()
+        val replies = chat.sendMessageStream(contents(question), repetitionPenaltyConfig = repetitionPenalty)
+        replies.catch { if (!repeating) throw it }.collect { message ->
+            if (repeating) return@collect
+            if (message.finishReason != null) {
+                contextFull = message.finishReason == "max_tokens"
+                return@collect
+            }
+            val piece = message.contents.toString()
+            if (piece.isEmpty()) return@collect
+            lastAt = System.nanoTime()
+            if (pieces++ == 0) {
+                firstAt = lastAt
+                firstMs = elapsedMs(start)
+            }
+            onText(piece)
+            answer.append(piece)
+            if (isLooping(answer)) {
+                repeating = true
+                chat.cancelProcess()
+            }
+        }
+        if (repeating) return End.Repeating
+        if (contextFull) return End.ContextFull
+        // 流式输出基本是一个 token 一段，所以速度是近似值
+        val seconds = (lastAt - firstAt) / 1e9
+        return End.Done(if (pieces > 1 && seconds > 0) Stats(firstMs, (pieces - 1) / seconds) else null)
+    }
+
+    fun stop() {
+        current?.cancelled = true
+        runCatching { conversation?.cancelProcess() }
+    }
+
+    fun release() {
+        stop()
+        scope.launch { lock.withLock { closeAll() } }
+    }
+
+    private fun closeAll() {
+        openChat = null
+        runCatching { conversation?.close() }
+        conversation = null
+        runCatching { engine?.close() }
+        engine = null
+    }
+
+    private fun elapsedMs(start: Long) = (System.nanoTime() - start) / 1_000_000
+
+    private companion object {
+        const val TAG = "NpuChat"
+
+        /**
+         * NPU 后端总是选概率最高的词，不加惩罚时这个小模型很容易复读。
+         * 实测 1.05 到 1.1 效果正常，1.2 会破坏菜谱、列表这类本来就有重复的内容。
+         */
+        val repetitionPenalty = RepetitionPenaltyConfig(repetitionPenalty = 1.1f, windowSize = 64)
+
+        /** 结尾 48 个字符是否由同一小段（最多 12 个字符）反复组成。不含文字的分隔线不算。 */
+        fun isLooping(text: CharSequence): Boolean {
+            if (text.length < 48) return false
+            val tail = text.subSequence(text.length - 48, text.length)
+            if (tail.none { it.isLetterOrDigit() }) return false
+            return (1..12).any { period -> (period until tail.length).all { tail[it] == tail[it - period] } }
+        }
+
+        /** 粗略偏高的估计：汉字约一个 token，英文约 2.5 个字符一个 token，每条消息另加格式标记。 */
+        fun estimateTokens(question: Question) =
+            ceil(question.text.sumOf { if (it.code < 0x80) 0.4 else 1.0 }).toInt() + 8 +
+                (if (question.image != null) IMAGE_TOKENS else 0) +
+                (question.audio?.let { ceil(Recorder.durationMs(it) / 1000.0 * AUDIO_TOKENS_PER_SECOND).toInt() + 8 } ?: 0)
+
+        /** 每张图固定 256 个 token，另加首尾标记。 */
+        const val IMAGE_TOKENS = 264
+        const val AUDIO_TOKENS_PER_SECOND = 6.25
+    }
+}

@@ -1,0 +1,335 @@
+package com.example.npuchat
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import java.io.File
+import java.util.UUID
+import kotlin.concurrent.thread
+
+/**
+ * 界面背后的全部状态。Activity 因转屏或切换深浅色重建时继续保留，生成也不会中断。
+ * 只在主线程读写；引擎的后台回调先切回主线程。
+ */
+class ChatSession(private val context: Context) {
+    sealed interface Phase {
+        data object NeedModel : Phase
+        data class Importing(val percent: Int) : Phase
+        data object Loading : Phase
+        data class LoadFailed(val error: String) : Phase
+        data class Ready(val loadMs: Long? = null) : Phase
+        data object Generating : Phase
+    }
+
+    interface Listener {
+        fun onPhaseChanged()
+        /** 换了一个对话。 */
+        fun onChatChanged()
+        fun onMessageAdded(message: Message)
+        fun onMessageChanged(message: Message)
+        fun onDraftChanged()
+        fun onRecordingChanged()
+        fun onError(title: String, detail: String)
+    }
+
+    var listener: Listener? = null
+    var phase: Phase = Phase.NeedModel
+        private set(value) {
+            field = value
+            listener?.onPhaseChanged()
+        }
+
+    var models = emptyList<Model>()
+        private set
+    var model: Model? = null
+        private set
+    var accelerator = Accelerator.NPU
+        private set
+
+    private val main = Handler(Looper.getMainLooper())
+    private val engine = ChatEngine(context)
+    private val store = ChatStore(File(context.filesDir, "chats"))
+    private val images = ImageStore(context)
+    private val preferences = context.getSharedPreferences("session", Context.MODE_PRIVATE)
+    private val saved = store.loadAll().toMutableList()
+
+    /** 准备随下一条消息发送的图片。 */
+    var draft: File? = null
+        private set(value) {
+            if (field != value) field?.takeIf { it.parentFile == context.cacheDir }?.delete()
+            field = value
+            listener?.onDraftChanged()
+        }
+
+    class Recording(val durationMs: Long, val level: Float)
+
+    /** 正在录音时不为空。 */
+    var recording: Recording? = null
+        private set(value) {
+            field = value
+            listener?.onRecordingChanged()
+        }
+    private var recorder: Recorder? = null
+
+    /** 正在生成的回复。 */
+    private var active: Message? = null
+
+    /** 只递增，用来忽略已经过时的加载结果。 */
+    private var loadCount = 0
+
+    /** 上次打开的对话；新对话发出第一条消息后才会保存。 */
+    var chat: Chat = saved.find { it.id == preferences.getString(KEY_CHAT, null) } ?: Chat()
+        private set(value) {
+            field = value
+            preferences.edit().putString(KEY_CHAT, value.id).apply()
+            listener?.onChatChanged()
+        }
+
+    /** 按最近使用排序。 */
+    val chats: List<Chat> get() = saved.sortedByDescending { it.updatedAt }
+    val idle get() = phase !is Phase.Importing && phase !is Phase.Loading && phase !is Phase.Generating
+
+    init {
+        images.clearDrafts()
+        // 上次导入到一半被关闭时留下的文件
+        context.filesDir.listFiles { file -> file.name.endsWith(".part") }?.forEach { it.delete() }
+        refreshModels()
+        val remembered = models.find { it.fileName == preferences.getString(KEY_MODEL, null) }
+        val choice = remembered ?: models.find { Accelerator.NPU in it.accelerators } ?: models.firstOrNull()
+        if (choice != null) {
+            val last = Accelerator.entries.find { it.name == preferences.getString(KEY_ACCELERATOR, null) }
+            select(choice, last?.takeIf { it in choice.accelerators } ?: choice.accelerators.first())
+        }
+    }
+
+    // region 模型
+
+    fun select(model: Model, accelerator: Accelerator) {
+        this.model = model
+        this.accelerator = accelerator
+        preferences.edit().putString(KEY_MODEL, model.fileName).putString(KEY_ACCELERATOR, accelerator.name).apply()
+        load()
+    }
+
+    fun load() {
+        val model = model ?: return
+        val count = ++loadCount
+        phase = Phase.Loading
+        engine.load(model, accelerator) { result ->
+            main.post {
+                if (count != loadCount) return@post
+                phase = result.fold({ Phase.Ready(it) }, { Phase.LoadFailed(it.message ?: it.toString()) })
+            }
+        }
+    }
+
+    /** 把硬件和内存让给性能测试，之后用 [load] 恢复。 */
+    fun unload() {
+        loadCount++
+        phase = Phase.Loading
+        engine.release()
+    }
+
+    fun importModel(uri: Uri) {
+        if (!idle) return
+        val before = phase
+        phase = Phase.Importing(0)
+        thread {
+            val result = runCatching {
+                ModelStore.import(context, uri) { percent -> main.post { phase = Phase.Importing(percent) } }
+            }
+            main.post {
+                refreshModels()
+                result.onSuccess { select(it, it.accelerators.first()) }.onFailure {
+                    phase = before
+                    listener?.onError("没能导入模型", it.message ?: it.toString())
+                }
+            }
+        }
+    }
+
+    fun delete(target: Model) {
+        target.file.delete()
+        // GPU 和 CPU 运行时会生成与模型差不多大的缓存，文件名以模型文件名开头
+        context.cacheDir.listFiles { file -> file.name.startsWith(target.fileName) }?.forEach { it.delete() }
+        refreshModels()
+        if (target != model) return
+        model = null
+        val next = models.firstOrNull()
+        if (next != null) {
+            select(next, next.accelerators.first())
+        } else {
+            loadCount++
+            engine.release()
+            phase = Phase.NeedModel
+        }
+    }
+
+    private fun refreshModels() {
+        models = ModelStore.list(context)
+    }
+
+    // endregion
+
+    // region 对话
+
+    fun newChat() {
+        if (chat.messages.isNotEmpty()) open(Chat())
+    }
+
+    fun open(target: Chat) {
+        if (target.id == chat.id) return
+        interrupt()
+        chat = target
+    }
+
+    fun delete(target: Chat) {
+        if (target.id == chat.id) {
+            interrupt()
+            chat = Chat()
+        }
+        saved.removeAll { it.id == target.id }
+        store.delete(target)
+    }
+
+    fun cameraUri(): Uri = images.cameraUri()
+
+    /** [uri] 为空表示刚拍的照片。 */
+    fun attach(uri: Uri?) {
+        thread {
+            val result = runCatching { images.prepare(uri ?: images.cameraPhoto()) }
+            main.post {
+                result.onSuccess { draft = it }.onFailure { listener?.onError("没能读取图片", it.message ?: it.toString()) }
+            }
+        }
+    }
+
+    fun removeDraft() {
+        draft = null
+    }
+
+    /** 调用前要先取得录音权限。 */
+    fun startRecording() {
+        if (recorder != null || phase !is Phase.Ready) return
+        try {
+            recorder = Recorder { duration, level ->
+                main.post { if (recorder != null) recording = Recording(duration, level) }
+            }
+            recording = Recording(0, 0f)
+        } catch (e: Exception) {
+            listener?.onError("无法录音", e.message ?: e.toString())
+        }
+    }
+
+    fun cancelRecording() {
+        val active = recorder ?: return
+        recorder = null
+        recording = null
+        active.stop()
+    }
+
+    /** 结束录音并发送，[text] 和待发图片会一起带上。 */
+    fun sendRecording(text: String) {
+        val active = recorder ?: return
+        recorder = null
+        recording = null
+        val pcm = active.stop()
+        if (pcm == null) listener?.onError("没有录到声音", "请靠近麦克风，说完再点发送。")
+        else sendAudio(text, pcm)
+    }
+
+    fun sendAudio(text: String, pcm: ByteArray) {
+        if (phase !is Phase.Ready) return
+        val file = File(context.filesDir, "audio/${UUID.randomUUID()}.wav")
+        file.parentFile!!.mkdirs()
+        Recorder.writeWav(file, pcm)
+        send(text, file)
+    }
+
+    fun send(text: String, audio: File? = null) {
+        if (phase !is Phase.Ready) return
+        val image = draft?.let(images::keep)
+        draft = null
+        val chat = chat
+        val history = turns(chat)
+        val reply = Message(fromUser = false)
+        active = reply
+        add(chat, Message(fromUser = true, text = text, image = image, audio = audio))
+        add(chat, reply)
+        if (saved.none { it.id == chat.id }) saved += chat
+        save(chat)
+        phase = Phase.Generating
+        engine.send(
+            chat.id, history, ChatEngine.Question(text, image, audio),
+            onText = { piece ->
+                main.post {
+                    reply.text += piece
+                    changed(chat, reply)
+                }
+            },
+            onEnd = { end -> main.post { finish(chat, reply, end) } },
+        )
+    }
+
+    fun stop() = engine.stop()
+
+    fun release() {
+        cancelRecording()
+        listener = null
+        engine.release()
+    }
+
+    /** 离开正在生成的对话：停止生成，已有的内容照常保存，界面立刻可用。 */
+    private fun interrupt() {
+        if (active == null) return
+        active = null
+        engine.stop()
+        phase = Phase.Ready()
+    }
+
+    private fun finish(chat: Chat, reply: Message, end: ChatEngine.End) {
+        reply.done = true
+        reply.note = when (end) {
+            is ChatEngine.End.Done -> end.stats?.let {
+                "首字 ${it.firstTokenMs} 毫秒 · 约 ${it.tokensPerSecond.toInt()} token/秒"
+            }.orEmpty()
+            ChatEngine.End.Stopped -> "已停止"
+            ChatEngine.End.Repeating -> "模型开始重复，已自动停止"
+            ChatEngine.End.ContextFull -> "回复达到长度上限，发“继续”可以接着说"
+            is ChatEngine.End.Failed -> "生成失败：${end.error.message}"
+        }
+        changed(chat, reply)
+        // 对话可能在停止期间被删除
+        if (saved.any { it.id == chat.id }) save(chat)
+        if (reply === active) {
+            active = null
+            phase = Phase.Ready()
+        }
+    }
+
+    /** 没有得到回复的问题不算，否则模型会看到两条连续的提问。 */
+    private fun turns(chat: Chat): List<ChatEngine.Turn> = chat.messages.zipWithNext()
+        .filter { (question, answer) -> question.fromUser && !answer.fromUser && answer.text.isNotBlank() }
+        .map { (question, answer) -> ChatEngine.Turn(ChatEngine.Question(question.text, question.image, question.audio), answer.text) }
+
+    private fun add(chat: Chat, message: Message) {
+        chat.messages += message
+        chat.updatedAt = System.currentTimeMillis()
+        listener?.onMessageAdded(message)
+    }
+
+    private fun changed(chat: Chat, message: Message) {
+        if (chat === this.chat) listener?.onMessageChanged(message)
+    }
+
+    private fun save(chat: Chat) = store.save(chat)
+
+    // endregion
+
+    private companion object {
+        const val KEY_MODEL = "model"
+        const val KEY_ACCELERATOR = "accelerator"
+        const val KEY_CHAT = "chat"
+    }
+}
