@@ -37,6 +37,14 @@
     <string name="scroll_down">回到底部</string>
     <string name="empty_title">有什么可以帮你？</string>
     <string name="choose_file">选择模型文件</string>
+    <string name="close">关闭</string>
+    <string name="replace">替换原文</string>
+    <string name="stop_short">停止</string>
+    <string name="open_app">打开方寸</string>
+    <string name="floating_ball">悬浮球</string>
+    <string name="floating_ball_on">悬浮球已打开</string>
+    <string name="floating_ball_detail">在任何应用里复制文字后点它，翻译、总结或润色</string>
+    <string name="floating_ball_action">用方寸处理刚复制的文字</string>
     <string name="retry">重新加载</string>
     <string-array name="suggestions">
         <item>用三句话介绍一下你自己</item>

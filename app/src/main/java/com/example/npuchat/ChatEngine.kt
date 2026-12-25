@@ -1,6 +1,8 @@
 package com.example.npuchat
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
@@ -25,8 +27,10 @@ import kotlinx.coroutines.sync.withLock
 /**
  * 只用指定的后端，不自动回退：加载成功就说明模型确实交给了它。
  * 所有操作由 [lock] 串行，生成结束前不会关闭原生对象。回调都在后台线程。
+ *
+ * 模型要占几 GB 内存，所以整个应用共用一个实例：用 [acquire] 取得，用完调用 [release]。
  */
-class ChatEngine(context: Context) {
+class ChatEngine private constructor(context: Context) {
     data class Stats(val firstTokenMs: Long, val tokensPerSecond: Double)
 
     data class Question(val text: String, val image: File? = null, val audio: File? = null)
@@ -44,9 +48,15 @@ class ChatEngine(context: Context) {
         data class Failed(val error: Throwable) : End
     }
 
-    private class Request {
+    /** 一次生成。取消只影响它自己，不会打断别处正在进行的生成。 */
+    inner class Request internal constructor() {
         @Volatile
-        var cancelled = false
+        internal var cancelled = false
+
+        fun cancel() {
+            cancelled = true
+            if (running === this) runCatching { conversation?.cancelProcess() }
+        }
     }
 
     private val nativeLibraryDir = context.applicationInfo.nativeLibraryDir
@@ -54,6 +64,9 @@ class ChatEngine(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Mutex()
     private var engine: Engine? = null
+
+    /** [engine] 里加载的模型和硬件。 */
+    private var loaded: Pair<Model, Accelerator>? = null
     private var contextTokens = 0
     private var supportsImages = false
     private var supportsAudio = false
@@ -66,12 +79,13 @@ class ChatEngine(context: Context) {
     private var conversation: Conversation? = null
 
     @Volatile
-    private var current: Request? = null
+    private var running: Request? = null
 
+    /** 已经加载好同一个模型时直接返回。 */
     fun load(model: Model, accelerator: Accelerator, onResult: (Result<Long>) -> Unit) {
-        stop()
         scope.launch {
             lock.withLock {
+                if (loaded == model to accelerator) return@withLock onResult(Result.success(0))
                 closeAll()
                 val start = System.nanoTime()
                 val result = runCatching {
@@ -91,6 +105,7 @@ class ChatEngine(context: Context) {
                     contextTokens = model.contextTokens
                     supportsImages = model.supportsImages
                     supportsAudio = model.supportsAudio
+                    loaded = model to accelerator
                     elapsedMs(start)
                 }
                 result.onFailure {
@@ -109,24 +124,28 @@ class ChatEngine(context: Context) {
         question: Question,
         onText: (String) -> Unit,
         onEnd: (End) -> Unit,
-    ) {
+    ): Request {
         val request = Request()
-        current = request
         scope.launch {
             lock.withLock {
                 val end = try {
+                    if (request.cancelled) return@withLock onEnd(End.Stopped)
                     val chat = conversationFor(chatId, history, question)
+                    running = request
                     if (request.cancelled) End.Stopped else generate(chat, question, onText)
                 } catch (e: CancellationException) {
                     End.Stopped
                 } catch (e: Throwable) {
                     Log.e(TAG, "Generation failed", e)
                     End.Failed(e)
+                } finally {
+                    running = null
                 }
                 if (end !is End.Done) openChat = null
                 onEnd(end)
             }
         }
+        return request
     }
 
     private fun conversationFor(chatId: String, history: List<Turn>, question: Question): Conversation {
@@ -207,14 +226,18 @@ class ChatEngine(context: Context) {
         openChat = null
     }
 
-    fun stop() {
-        current?.cancelled = true
-        runCatching { conversation?.cancelProcess() }
+    /** 立刻卸载模型，用于模型被删除时。 */
+    fun unload() {
+        scope.launch { lock.withLock { closeAll() } }
     }
 
+    /** 与 [acquire] 成对调用，在主线程。没人用之后过几秒才卸载，连续划词时不用反复加载。 */
     fun release() {
-        stop()
-        scope.launch { lock.withLock { closeAll() } }
+        if (--users == 0) main.postDelayed(unloadIfUnused, KEEP_LOADED_MS)
+    }
+
+    private val unloadIfUnused = Runnable {
+        scope.launch { lock.withLock { if (users == 0) closeAll() } }
     }
 
     private fun closeAll() {
@@ -223,21 +246,37 @@ class ChatEngine(context: Context) {
         conversation = null
         runCatching { engine?.close() }
         engine = null
+        loaded = null
     }
 
     private fun elapsedMs(start: Long) = (System.nanoTime() - start) / 1_000_000
 
-    private companion object {
-        const val TAG = "NpuChat"
+    companion object {
+        private const val TAG = "NpuChat"
+        /** 不能太长：应用退到后台约 10 秒后会被系统冻结，那时定时器不再运行，内存就一直占着。 */
+        private const val KEEP_LOADED_MS = 5_000L
+        private val main by lazy { Handler(Looper.getMainLooper()) }
+        private var instance: ChatEngine? = null
+
+        @Volatile
+        private var users = 0
+
+        /** 在主线程调用。 */
+        fun acquire(context: Context): ChatEngine {
+            val engine = instance ?: ChatEngine(context.applicationContext).also { instance = it }
+            users++
+            main.removeCallbacks(engine.unloadIfUnused)
+            return engine
+        }
 
         /**
          * NPU 后端总是选概率最高的词，不加惩罚时这个小模型很容易复读。
          * 实测 1.05 到 1.1 效果正常，1.2 会破坏菜谱、列表这类本来就有重复的内容。
          */
-        val repetitionPenalty = RepetitionPenaltyConfig(repetitionPenalty = 1.1f, windowSize = 64)
+        private val repetitionPenalty = RepetitionPenaltyConfig(repetitionPenalty = 1.1f, windowSize = 64)
 
         /** 结尾 48 个字符是否由同一小段（最多 12 个字符）反复组成。不含文字的分隔线不算。 */
-        fun isLooping(text: CharSequence): Boolean {
+        private fun isLooping(text: CharSequence): Boolean {
             if (text.length < 48) return false
             val tail = text.subSequence(text.length - 48, text.length)
             if (tail.none { it.isLetterOrDigit() }) return false
@@ -251,7 +290,7 @@ class ChatEngine(context: Context) {
                 (question.audio?.let { ceil(Recorder.durationMs(it) / 1000.0 * AUDIO_TOKENS_PER_SECOND).toInt() + 8 } ?: 0)
 
         /** 每张图固定 256 个 token，另加首尾标记。 */
-        const val IMAGE_TOKENS = 264
-        const val AUDIO_TOKENS_PER_SECOND = 6.25
+        private const val IMAGE_TOKENS = 264
+        private const val AUDIO_TOKENS_PER_SECOND = 6.25
     }
 }

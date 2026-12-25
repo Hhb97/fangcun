@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingTop="12dp"
+    android:paddingBottom="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingEnd="8dp">
+
+        <LinearLayout
+            android:id="@+id/tasks"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="horizontal" />
+
+        <ImageButton
+            android:id="@+id/close"
+            style="@style/IconButton"
+            android:contentDescription="@string/close"
+            android:src="@drawable/ic_close" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/source"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:ellipsize="end"
+        android:maxLines="2"
+        android:paddingHorizontal="24dp"
+        android:textColor="@color/muted"
+        android:textSize="14sp" />
+
+    <com.example.npuchat.PanelScrollView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp">
+
+        <com.example.npuchat.ReplyView
+            android:id="@+id/reply"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="96dp"
+            android:paddingHorizontal="24dp" />
+    </com.example.npuchat.PanelScrollView>
+
+    <TextView
+        android:id="@+id/problem"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingHorizontal="24dp"
+        android:paddingTop="8dp"
+        android:textColor="@color/muted"
+        android:textSize="14sp"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:orientation="horizontal"
+        android:paddingStart="24dp"
+        android:paddingEnd="16dp">
+
+        <TextView
+            android:id="@+id/replace"
+            style="@style/PrimaryButton"
+            android:layout_marginEnd="8dp"
+            android:text="@string/replace"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/copy"
+            style="@style/PrimaryButton"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/button_outline"
+            android:text="@string/copy_code"
+            android:textColor="@color/text"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/action"
+            style="@style/PrimaryButton"
+            android:background="@drawable/button_outline"
+            android:textColor="@color/text"
+            android:visibility="gone" />
+    </LinearLayout>
+</LinearLayout>

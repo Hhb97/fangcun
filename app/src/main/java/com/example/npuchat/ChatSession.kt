@@ -48,7 +48,7 @@ class ChatSession(private val context: Context) {
         private set
 
     private val main = Handler(Looper.getMainLooper())
-    private val engine = ChatEngine(context)
+    private val engine = ChatEngine.acquire(context)
     private val store = ChatStore(File(context.filesDir, "chats"))
     private val images = ImageStore(context)
     private val preferences = context.getSharedPreferences("session", Context.MODE_PRIVATE)
@@ -82,6 +82,7 @@ class ChatSession(private val context: Context) {
 
     /** 正在生成的回复。 */
     private var active: Message? = null
+    private var request: ChatEngine.Request? = null
 
     /** 只递增，用来忽略已经过时的加载结果。 */
     private var loadCount = 0
@@ -95,6 +96,21 @@ class ChatSession(private val context: Context) {
             listener?.onChatChanged()
         }
 
+    /** 离开一段时间后已经交还引擎，回来时要重新加载。 */
+    private var asleep = false
+    private val sleep = object : Runnable {
+        override fun run() {
+            when {
+                phase is Phase.Ready -> {
+                    asleep = true
+                    engine.release()
+                }
+                // 等手头的事做完
+                !idle -> main.postDelayed(this, SLEEP_AFTER_MS)
+            }
+        }
+    }
+
     /** 按最近使用排序。 */
     val chats: List<Chat> get() = saved.sortedByDescending { it.updatedAt }
     val idle get() = phase !is Phase.Importing && phase !is Phase.Loading && phase !is Phase.Generating
@@ -104,12 +120,20 @@ class ChatSession(private val context: Context) {
         // 上次导入到一半被关闭时留下的文件
         context.filesDir.listFiles { file -> file.name.endsWith(".part") }?.forEach { it.delete() }
         refreshModels()
-        val remembered = models.find { it.fileName == preferences.getString(KEY_MODEL, null) }
-        val choice = remembered ?: models.find { Accelerator.NPU in it.accelerators } ?: models.firstOrNull()
-        if (choice != null) {
-            val last = Accelerator.entries.find { it.name == preferences.getString(KEY_ACCELERATOR, null) }
-            select(choice, last?.takeIf { it in choice.accelerators } ?: choice.accelerators.first())
-        }
+        ModelStore.selected(context)?.let { (model, accelerator) -> select(model, accelerator) }
+    }
+
+    /** 悬浮球会让应用一直留在后台，系统无法自动回收内存，所以离开聊天页一会儿就卸载模型。 */
+    fun onHidden() {
+        main.postDelayed(sleep, SLEEP_AFTER_MS)
+    }
+
+    fun onVisible() {
+        main.removeCallbacks(sleep)
+        if (!asleep) return
+        asleep = false
+        ChatEngine.acquire(context)
+        load()
     }
 
     // region 模型
@@ -117,7 +141,7 @@ class ChatSession(private val context: Context) {
     fun select(model: Model, accelerator: Accelerator) {
         this.model = model
         this.accelerator = accelerator
-        preferences.edit().putString(KEY_MODEL, model.fileName).putString(KEY_ACCELERATOR, accelerator.name).apply()
+        ModelStore.select(context, model, accelerator)
         load()
     }
 
@@ -163,7 +187,7 @@ class ChatSession(private val context: Context) {
             select(next, next.accelerators.first())
         } else {
             loadCount++
-            engine.release()
+            engine.unload()
             phase = Phase.NeedModel
         }
     }
@@ -293,7 +317,7 @@ class ChatSession(private val context: Context) {
         if (saved.none { it.id == chat.id }) saved += chat
         save(chat)
         phase = Phase.Generating
-        engine.send(
+        request = engine.send(
             chat.id, history, ChatEngine.Question(text, image, audio),
             onText = { piece ->
                 main.post {
@@ -305,19 +329,23 @@ class ChatSession(private val context: Context) {
         )
     }
 
-    fun stop() = engine.stop()
+    fun stop() {
+        request?.cancel()
+    }
 
     fun release() {
         cancelRecording()
         listener = null
-        engine.release()
+        stop()
+        main.removeCallbacks(sleep)
+        if (!asleep) engine.release()
     }
 
     /** 离开正在生成的对话：停止生成，已有的内容照常保存，界面立刻可用。 */
     private fun interrupt() {
         if (active == null) return
         active = null
-        engine.stop()
+        stop()
         phase = Phase.Ready()
     }
 
@@ -361,8 +389,7 @@ class ChatSession(private val context: Context) {
     // endregion
 
     private companion object {
-        const val KEY_MODEL = "model"
-        const val KEY_ACCELERATOR = "accelerator"
         const val KEY_CHAT = "chat"
+        const val SLEEP_AFTER_MS = 60_000L
     }
 }

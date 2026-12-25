@@ -10,9 +10,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.text.format.DateUtils
@@ -29,6 +31,7 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import com.example.npuchat.ChatSession.Phase
 import java.io.File
@@ -45,6 +48,9 @@ class MainActivity : Activity(), ChatSession.Listener {
     private var dialog: Dialog? = null
     private var player: MediaPlayer? = null
     private var speaking: Message? = null
+
+    /** 刚打开系统的授权页面，回来时如果已允许就打开悬浮球。 */
+    private var askedForBall = false
     private val speaker by lazy {
         Speaker(applicationContext, onStopped = ::stopSpeaking) {
             onError("无法朗读", "手机上没有可用的语音朗读服务，可以在系统设置里安装或启用。")
@@ -96,6 +102,7 @@ class MainActivity : Activity(), ChatSession.Listener {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
         })
+        findViewById<View>(R.id.ball).setOnClickListener { toggleBall() }
         addSuggestions()
         setUpScrolling()
 
@@ -108,8 +115,28 @@ class MainActivity : Activity(), ChatSession.Listener {
     @Deprecated("Deprecated in Java")
     override fun onRetainNonConfigurationInstance(): Any = session
 
+    override fun onStart() {
+        super.onStart()
+        FloatingBall.onActivityVisible(true)
+        session.onVisible()
+    }
+
+    /** 从系统设置授权回来，或重启手机后第一次打开，都在这里让悬浮球恢复。 */
+    override fun onResume() {
+        super.onResume()
+        if (askedForBall) {
+            askedForBall = false
+            if (FloatingBall.isAllowed(this)) FloatingBall.setEnabled(this, true)
+        } else {
+            FloatingBall.sync(this)
+        }
+        updateBallSwitch()
+    }
+
     override fun onStop() {
         super.onStop()
+        FloatingBall.onActivityVisible(false)
+        session.onHidden()
         stopPlaying()
         stopSpeaking()
         // 退到后台后系统不再提供声音，继续录没有意义
@@ -451,6 +478,29 @@ class MainActivity : Activity(), ChatSession.Listener {
         dialog?.dismiss()
         dialog = next
         next.show()
+    }
+
+    private fun toggleBall() {
+        if (FloatingBall.isAllowed(this)) {
+            FloatingBall.setEnabled(this, !FloatingBall.isEnabled(this))
+            updateBallSwitch()
+            return
+        }
+        showDialog(
+            AlertDialog.Builder(this)
+                .setTitle("允许显示在其他应用上面")
+                .setMessage("悬浮球需要这个权限。在接下来的页面里打开“${getString(R.string.app_name)}”，再返回这里。\n\n只有点悬浮球时才会读取剪贴板，内容只在手机上处理。")
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("去设置") { _, _ ->
+                    askedForBall = true
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.fromParts("package", packageName, null)))
+                }
+                .create()
+        )
+    }
+
+    private fun updateBallSwitch() {
+        findViewById<Switch>(R.id.ball_switch).isChecked = FloatingBall.isEnabled(this)
     }
 
     private fun record() {

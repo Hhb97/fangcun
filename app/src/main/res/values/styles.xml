@@ -25,6 +25,10 @@
         <item name="android:forceDarkAllowed">false</item>
     </style>
 
+    <style name="PanelTheme" parent="SheetTheme">
+        <item name="android:windowCloseOnTouchOutside">true</item>
+    </style>
+
     <style name="IconButton">
         <item name="android:layout_width">48dp</item>
         <item name="android:layout_height">48dp</item>

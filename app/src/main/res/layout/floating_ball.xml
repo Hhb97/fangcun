@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 可点区域 48dp，看得见的圆 40dp。颜色固定，深色和浅色背景上都看得清。折叠时外层变窄，圆球只露出一半 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:contentDescription="@string/floating_ball_action">
+
+    <ImageView
+        android:id="@+id/ball"
+        android:layout_width="@dimen/floating_ball"
+        android:layout_height="@dimen/floating_ball"
+        android:background="@drawable/floating_ball"
+        android:importantForAccessibility="no"
+        android:padding="12dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_mark"
+        android:tint="#FFFFFF" />
+</FrameLayout>

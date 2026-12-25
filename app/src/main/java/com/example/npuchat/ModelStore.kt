@@ -48,6 +48,8 @@ data class Model(val file: File) {
 object ModelStore {
     const val EXTENSION = ".litertlm"
     private const val HEADER = "LITERTLM"
+    private const val KEY_MODEL = "model"
+    private const val KEY_ACCELERATOR = "accelerator"
 
     /** 已知校验值的模型，导入时核对完整性。 */
     class Known(val name: String, val fileName: String, val sha256: String, val contextTokens: Int)
@@ -82,6 +84,23 @@ object ModelStore {
     fun list(context: Context): List<Model> =
         context.filesDir.listFiles { file -> file.name.endsWith(EXTENSION) }.orEmpty()
             .sortedBy { it.name.lowercase() }.map(::Model)
+
+    /** 上次选择的模型和硬件；没选过时优先用 NPU 模型。一个模型都没有时为空。 */
+    fun selected(context: Context): Pair<Model, Accelerator>? {
+        val preferences = preferences(context)
+        val models = list(context)
+        val model = models.find { it.fileName == preferences.getString(KEY_MODEL, null) }
+            ?: models.find { Accelerator.NPU in it.accelerators }
+            ?: models.firstOrNull()
+            ?: return null
+        val last = model.accelerators.find { it.name == preferences.getString(KEY_ACCELERATOR, null) }
+        return model to (last ?: model.accelerators.first())
+    }
+
+    fun select(context: Context, model: Model, accelerator: Accelerator) = preferences(context).edit()
+        .putString(KEY_MODEL, model.fileName).putString(KEY_ACCELERATOR, accelerator.name).apply()
+
+    private fun preferences(context: Context) = context.getSharedPreferences("session", Context.MODE_PRIVATE)
 
     fun file(context: Context, model: Known) = File(context.filesDir, model.fileName)
 
