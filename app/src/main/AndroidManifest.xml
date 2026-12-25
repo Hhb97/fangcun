@@ -28,13 +28,6 @@
             </intent-filter>
         </activity>
 
-        <!-- 单独的进程：某个后端崩溃时不影响聊天，中途退出时也能立刻释放资源 -->
-        <activity
-            android:name=".BenchmarkActivity"
-            android:exported="false"
-            android:label="@string/benchmark"
-            android:process=":benchmark" />
-
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"

@@ -124,13 +124,6 @@ class ChatSession(private val context: Context) {
         }
     }
 
-    /** 把硬件和内存让给性能测试，之后用 [load] 恢复。 */
-    fun unload() {
-        loadCount++
-        phase = Phase.Loading
-        engine.release()
-    }
-
     fun importModel(uri: Uri) {
         if (!idle) return
         val before = phase

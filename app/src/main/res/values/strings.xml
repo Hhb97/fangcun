@@ -2,9 +2,7 @@
 <resources>
     <string name="app_name">方寸</string>
     <string name="new_chat">新对话</string>
-    <string name="more">更多</string>
     <string name="history">历史对话</string>
-    <string name="choose_model">选择模型</string>
     <string name="delete">删除</string>
     <string name="selected">当前使用</string>
     <string name="send">发送</string>
@@ -28,9 +26,6 @@
     <string name="empty_title">想聊点什么？</string>
     <string name="empty_body">模型在手机上运行，断网也能用。</string>
     <string name="choose_file">选择模型文件</string>
-    <string name="benchmark">性能对比</string>
-    <string name="back">返回</string>
-    <string name="start_benchmark">开始测试</string>
     <string name="retry">重新加载</string>
     <string-array name="suggestions">
         <item>用三句话介绍一下你自己</item>

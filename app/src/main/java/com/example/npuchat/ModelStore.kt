@@ -52,18 +52,6 @@ object ModelStore {
     /** 已知校验值的模型，导入时核对完整性。 */
     class Known(val name: String, val fileName: String, val sha256: String, val contextTokens: Int)
 
-    val npuModel = Known(
-        "Gemma 3 1B",
-        "Gemma3-1B-IT_q4_ekv1280_mt6993.litertlm",
-        "adb161e25d7f3ad753d07f66992a8b88015b662e343c35edd16a0a2914cd8960",
-        1280,
-    )
-    val genericModel = Known(
-        "Gemma 3 1B 通用版",
-        "gemma3-1b-it-int4.litertlm",
-        "1325ae366d31950f137c9c357b9fa89448b176d76998180c08ceaca78bba98be",
-        4096,
-    )
     /** 推荐的聊天模型。实测 1B 版写到数字时经常死循环，这个不会。 */
     val recommended = Known(
         "Gemma 3n E2B",
@@ -71,7 +59,21 @@ object ModelStore {
         "ba38d54766a3a51cb977499a852d9839843c496a4f2f16c8b472a2cd52b8ab94",
         4096,
     )
-    val known = listOf(npuModel, genericModel, recommended)
+    val known = listOf(
+        recommended,
+        Known(
+            "Gemma 3 1B",
+            "Gemma3-1B-IT_q4_ekv1280_mt6993.litertlm",
+            "adb161e25d7f3ad753d07f66992a8b88015b662e343c35edd16a0a2914cd8960",
+            1280,
+        ),
+        Known(
+            "Gemma 3 1B 通用版",
+            "gemma3-1b-it-int4.litertlm",
+            "1325ae366d31950f137c9c357b9fa89448b176d76998180c08ceaca78bba98be",
+            4096,
+        ),
+    )
 
     private val chip = Regex("(?<![a-z0-9])(mt\\d{4}|sm\\d{4}|qcs\\d{4}|tensor_g\\d)(?![0-9])", RegexOption.IGNORE_CASE)
 

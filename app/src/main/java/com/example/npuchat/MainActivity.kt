@@ -62,7 +62,6 @@ class MainActivity : Activity(), ChatSession.Listener {
         findViewById<View>(R.id.new_chat).setOnClickListener { session.newChat() }
         findViewById<View>(R.id.history).setOnClickListener { showHistory() }
         findViewById<View>(R.id.model).setOnClickListener { showModels() }
-        findViewById<View>(R.id.more).setOnClickListener(::showMenu)
         findViewById<View>(R.id.setup_secondary).setOnClickListener { showModels() }
         findViewById<View>(R.id.add_image).setOnClickListener(::showImageMenu)
         findViewById<View>(R.id.draft_remove).setOnClickListener { session.removeDraft() }
@@ -476,18 +475,6 @@ class MainActivity : Activity(), ChatSession.Listener {
         showDialog(viewer)
     }
 
-    private fun showMenu(anchor: View) {
-        PopupMenu(this, anchor, Gravity.END).apply {
-            menu.add(R.string.benchmark).setEnabled(session.idle).setOnMenuItemClickListener {
-                session.unload()
-                @Suppress("DEPRECATION")
-                startActivityForResult(Intent(this@MainActivity, BenchmarkActivity::class.java), BENCHMARK)
-                true
-            }
-            show()
-        }
-    }
-
     // Android 13 起系统会自己弹出“已复制”的提示，低版本不另外提示
     private fun copy(text: String) =
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(null, text.trim()))
@@ -497,7 +484,6 @@ class MainActivity : Activity(), ChatSession.Listener {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == BENCHMARK) session.load()
         val uri = data?.data
         if (requestCode == PICK_MODEL && resultCode == RESULT_OK && uri != null) session.importModel(uri)
         if (requestCode == PICK_IMAGE && resultCode == RESULT_OK && uri != null) session.attach(uri)
@@ -512,9 +498,8 @@ class MainActivity : Activity(), ChatSession.Listener {
 
     private companion object {
         const val PICK_MODEL = 1
-        const val BENCHMARK = 2
-        const val PICK_IMAGE = 3
-        const val TAKE_PHOTO = 4
-        const val RECORD = 5
+        const val PICK_IMAGE = 2
+        const val TAKE_PHOTO = 3
+        const val RECORD = 4
     }
 }
