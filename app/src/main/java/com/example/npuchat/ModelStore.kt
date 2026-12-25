@@ -59,7 +59,8 @@ object ModelStore {
         "Gemma 3n E2B",
         "gemma-3n-E2B-it-int4.mediatek.mt6993.litertlm",
         "ba38d54766a3a51cb977499a852d9839843c496a4f2f16c8b472a2cd52b8ab94",
-        4096,
+        // NPU 版编译时固定为 2048。填大了不会报错，只在日志里有一条警告，长文字会处理到一半中断
+        2048,
     )
     val known = listOf(
         recommended,

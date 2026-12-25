@@ -276,6 +276,29 @@ class DeviceTest : Instrumentation() {
 
         clipboard(english)
 
+        // 接近上限的文字也要能完整处理，上限填错时只有这样才测得出来
+        val sentences = listOf(
+            "清晨的集市刚刚开张，卖菜的老人把新摘的青菜一把一把码整齐，水珠还挂在叶子上。",
+            "街角的面馆飘出热气，赶路的人停下来要一碗面，边吃边看手里的报纸。",
+            "河边有几个孩子在放风筝，线越放越长，风筝慢慢变成天上的一个小点。",
+            "中午的太阳很好，修车的师傅坐在树下打盹，旁边的收音机还在播评书。",
+            "傍晚下了一阵小雨，青石板路上映出灯笼的影子，行人都放慢了脚步。",
+        )
+        fun upTo(task: TextTask): String {
+            val limit = task.maxTokens(session.model!!.contextTokens)
+            val days = generateSequence(1) { it + 1 }.map { "第${it}天，" + sentences[it % sentences.size] }
+            val text = StringBuilder()
+            for (day in days) {
+                if (ChatEngine.estimateTokens(ChatEngine.Question(text.toString() + day)) > limit) break
+                text.append(day)
+            }
+            report("  ${task.label}接近上限的文字：${text.length} 字")
+            return text.toString()
+        }
+        check("长文字能翻译完", process(TextTask.TRANSLATE, upTo(TextTask.TRANSLATE)).length > 1000)
+        check("长文字能润色完", process(TextTask.POLISH, upTo(TextTask.POLISH)).length > 400)
+        check("长文字能总结完", process(TextTask.SUMMARIZE, upTo(TextTask.SUMMARIZE)).length in 10..400)
+
         openPanel(article.repeat(20))
         check("太长时有明确提示", !panel!!.running && "太长" in panelText())
         shot("text_too_long")

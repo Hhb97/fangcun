@@ -16,7 +16,7 @@
 
 ## 下载安装
 
-1. 在 [Releases](https://github.com/Hhb97/fangcun/releases/latest) 下载 `fangcun-1.1.0.apk`（21 MB），在手机上打开安装。系统提示来源未知时，允许浏览器或文件管理器安装应用。
+1. 在 [Releases](https://github.com/Hhb97/fangcun/releases/latest) 下载 `fangcun-1.1.1.apk`（21 MB），在手机上打开安装。系统提示来源未知时，允许浏览器或文件管理器安装应用。
 2. 下载模型。安装包不包含模型，要先在 Hugging Face 登录并同意 Gemma 使用条款，再下载这个文件（4.33 GB）：
    [`gemma-3n-E2B-it-int4.mediatek.mt6993.litertlm`](https://huggingface.co/google/gemma-3n-E2B-it-litert-lm)
 3. 把模型文件放到手机的 Download 文件夹，打开应用，点“选择模型文件”导入。加载完成后就可以离线使用。
@@ -29,7 +29,7 @@
 
 应用没有联网权限，只在语音提问时使用麦克风，只有打开悬浮球时才需要悬浮窗权限。卸载应用会同时删除模型和对话。
 
-安装包的 SHA-256：`8f4ea002b39aa28a0c6bd6ac665a8d4bf008714fdc7848528bd8b26627680be7`
+安装包的 SHA-256：`80304964220a3d950fa3bf5b266d9f106d4732b126290164acad710af2969a52`
 
 文件名里带芯片型号的是 NPU 专用模型，只能在对应的芯片上运行。
 
@@ -51,7 +51,7 @@
 **说明**
 
 - 中文译成英文，其他语言译成简体中文。
-- 翻译和润色一次最多约 1900 字，总结约 2900 字，太长时会提示。
+- 翻译和润色一次最多约 900 字，总结约 1400 字，太长时会提示。
 - 处理结果不保存到聊天记录。
 
 ## 构建
@@ -83,6 +83,7 @@ adb shell am instrument -w com.example.npuchat.test/com.example.npuchat.DeviceTe
 ## 实现说明
 
 - **版本要配套**：LiteRT-LM 0.21.0 基于 LiteRT 2.5.0，升级时要和 NPU 运行时一起换。
+- **上下文是 2048**：E2B 的 NPU 版编译时固定为这个长度，填得更大不会报错，但长文字会处理到一半中断。
 - **不自动回退**：选了 NPU 就只用 NPU，加载失败会直接报错，不会悄悄换成 CPU。
 - **图片和语音编码在 CPU 上运行**：实测比 NPU 快，也更省内存。生成回答仍在 NPU 上。
 - **整个应用只加载一份模型**：聊天页和划词面板共用。面板关闭几秒后卸载，聊天页退到后台一分钟后卸载，回来时重新加载。

@@ -28,7 +28,7 @@ class TextTaskTest {
     /** 原文、指令和同样长的译文要能一起放进上下文。 */
     @Test
     fun leavesRoomForTheResult() {
-        for (context in listOf(1280, 4096)) {
+        for (context in listOf(1280, 2048, 4096)) {
             assertTrue(TextTask.TRANSLATE.maxTokens(context) * 2 < context)
             for (task in TextTask.entries) assertTrue(task.maxTokens(context) in 1 until context * 3 / 4)
         }
