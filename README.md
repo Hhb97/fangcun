@@ -56,3 +56,7 @@ adb shell am instrument -w com.example.npuchat.test/com.example.npuchat.DeviceTe
 - **重复惩罚设为 1.1**：NPU 后端默认总是选概率最高的词，容易复读。
 
 依据见 [`ChatEngine.kt`](app/src/main/java/com/example/npuchat/ChatEngine.kt) 里的注释。
+
+## 许可证
+
+代码使用 [Apache License 2.0](LICENSE)。模型不包含在内，使用时须遵守 [Gemma 使用条款](https://ai.google.dev/gemma/terms)。
