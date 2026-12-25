@@ -59,6 +59,7 @@ class ChatEngine(context: Context) {
     private var supportsAudio = false
 
     /** [conversation] 对应的对话；为空表示它的状态不可靠，下次要用文字记录重建。 */
+    @Volatile
     private var openChat: String? = null
 
     @Volatile
@@ -199,6 +200,11 @@ class ChatEngine(context: Context) {
         // 流式输出基本是一个 token 一段，所以速度是近似值
         val seconds = (lastAt - firstAt) / 1e9
         return End.Done(if (pieces > 1 && seconds > 0) Stats(firstMs, (pieces - 1) / seconds) else null)
+    }
+
+    /** 对话内容被改过，下次按新的文字记录重建。 */
+    fun forget() {
+        openChat = null
     }
 
     fun stop() {

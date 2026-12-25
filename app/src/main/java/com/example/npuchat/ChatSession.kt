@@ -62,6 +62,14 @@ class ChatSession(private val context: Context) {
             listener?.onDraftChanged()
         }
 
+    /** 正在编辑最后一个问题，下次发送会替换它和它的回复。 */
+    var editing = false
+        set(value) {
+            if (field == value) return
+            field = value
+            listener?.onDraftChanged()
+        }
+
     class Recording(val durationMs: Long, val level: Float)
 
     /** 正在录音时不为空。 */
@@ -82,6 +90,7 @@ class ChatSession(private val context: Context) {
     var chat: Chat = saved.find { it.id == preferences.getString(KEY_CHAT, null) } ?: Chat()
         private set(value) {
             field = value
+            editing = false
             preferences.edit().putString(KEY_CHAT, value.id).apply()
             listener?.onChatChanged()
         }
@@ -186,6 +195,11 @@ class ChatSession(private val context: Context) {
         store.delete(target)
     }
 
+    fun rename(target: Chat, title: String) {
+        target.customTitle = title.trim().take(60)
+        save(target)
+    }
+
     fun cameraUri(): Uri = images.cameraUri()
 
     /** [uri] 为空表示刚拍的照片。 */
@@ -244,6 +258,32 @@ class ChatSession(private val context: Context) {
         if (phase !is Phase.Ready) return
         val image = draft?.let(images::keep)
         draft = null
+        if (!editing) return ask(text, image, audio)
+        editing = false
+        val old = removeLastTurn() ?: return ask(text, image, audio)
+        if (image != null) old.image?.delete()
+        ask(text, image ?: old.image, audio ?: old.audio)
+    }
+
+    /** 重新回答最后一个问题。NPU 每次都选概率最高的词，说完的回复重来结果一样，所以只用于没说完的。 */
+    fun retry() {
+        if (phase !is Phase.Ready || chat.messages.lastOrNull()?.interrupted != true) return
+        val question = removeLastTurn() ?: return
+        ask(question.text, question.image, question.audio)
+    }
+
+    /** 去掉最后一问一答，返回那个问题。 */
+    private fun removeLastTurn(): Message? {
+        val index = chat.messages.indexOfLast { it.fromUser }
+        if (index < 0) return null
+        val question = chat.messages[index]
+        chat.messages.subList(index, chat.messages.size).clear()
+        engine.forget()
+        listener?.onChatChanged()
+        return question
+    }
+
+    private fun ask(text: String, image: File?, audio: File?) {
         val chat = chat
         val history = turns(chat)
         val reply = Message(fromUser = false)
@@ -285,7 +325,7 @@ class ChatSession(private val context: Context) {
         reply.done = true
         reply.note = when (end) {
             is ChatEngine.End.Done -> end.stats?.let {
-                "首字 ${it.firstTokenMs} 毫秒 · 约 ${it.tokensPerSecond.toInt()} token/秒"
+                "${Message.STATS_PREFIX} ${it.firstTokenMs} 毫秒 · 约 ${it.tokensPerSecond.toInt()} token/秒"
             }.orEmpty()
             ChatEngine.End.Stopped -> "已停止"
             ChatEngine.End.Repeating -> "模型开始重复，已自动停止"

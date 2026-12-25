@@ -26,7 +26,8 @@ import java.io.File
  * 只删除自己创建的对话，并恢复原来选择的模型和对话。
  *
  * adb shell am instrument -w com.example.npuchat.test/com.example.npuchat.DeviceTest
- * 加上 `-e mode images` 只测图片提问，`-e mode voice` 只测语音提问，`-e mode loops` 比较各个 NPU 模型是否容易复读。
+ * 加上 `-e mode images` 只测图片提问，`-e mode voice` 只测语音提问，
+ * `-e mode interactions` 只测侧栏、编辑、重试和滚动，`-e mode loops` 比较各个 NPU 模型是否容易复读。
  */
 class DeviceTest : Instrumentation() {
     @Volatile
@@ -60,6 +61,7 @@ class DeviceTest : Instrumentation() {
                 "loops" -> loops()
                 "images" -> images()
                 "voice" -> voice()
+                "interactions" -> interactions()
                 else -> run()
             }
         } catch (e: Throwable) {
@@ -132,8 +134,6 @@ class DeviceTest : Instrumentation() {
         check("之后还能正常聊", ask("你好").isNotBlank())
 
         ui { session.open(first) }
-        click(R.id.history)
-        shot("history")
         click(R.id.model)
         shot("models")
         ui { (field("dialog") as android.app.Dialog).dismiss() }
@@ -158,6 +158,68 @@ class DeviceTest : Instrumentation() {
         shot("light_models")
         ui { (field("dialog") as android.app.Dialog).dismiss() }
     }
+
+    private fun interactions() {
+        ready()
+        ui { session.newChat() }
+        shot("empty")
+        check("就绪时不显示状态", !activity.findViewById<View>(R.id.status_row).isShown)
+        check("新对话显示示例问题", activity.findViewById<View>(R.id.suggestions).isShown)
+
+        ask("我叫小红，请记住我的名字。")
+        type("详细介绍一下中国历史上的主要朝代")
+        waitFor("开始输出") { session.chat.messages.last().text.length > 20 }
+        SystemClock.sleep(300)
+        val question = lastRow(1)
+        check("问题停在屏幕顶部", top(question) in -8..8)
+        shot("pinned")
+        click(R.id.send)
+        ready()
+        val reply = session.chat.messages.last()
+        check("停止后可以重试", reply.interrupted && lastRow(0).findViewById<View>(R.id.retry).isShown)
+        shot("stopped")
+
+        ui { lastRow(0).findViewById<View>(R.id.retry).performClick() }
+        waitFor("重试开始输出") { session.chat.messages.last().let { it !== reply && it.text.length > 20 } }
+        click(R.id.send)
+        ready()
+        check("重试替换了原来的回复", session.chat.messages.size == 4)
+
+        ui { session.editing = true }
+        check("编辑时有提示", activity.findViewById<View>(R.id.editing).isShown)
+        check("编辑后重新回答，仍记得前文", "小红" in ask("我叫什么名字？"))
+        check("编辑替换了原来的问题", session.chat.messages.size == 4 && session.chat.messages[2].text == "我叫什么名字？" && !session.editing)
+        check("说完的回复不显示重试", !lastRow(0).findViewById<View>(R.id.retry).isShown)
+        shot("actions")
+
+        val chat = session.chat
+        ui { session.rename(chat, " 小红的对话 ") }
+        click(R.id.history)
+        SystemClock.sleep(600)
+        ui { activity.findViewById<EditText>(R.id.history_search).setText("小红的") }
+        val list = activity.findViewById<android.widget.LinearLayout>(R.id.history_list)
+        check("能按新名字搜到", list.childCount == 2 && (list.getChildAt(1) as TextView).text == "小红的对话")
+        shot("drawer")
+        ui { activity.findViewById<EditText>(R.id.history_search).setText("不存在的内容") }
+        check("搜不到时有提示", list.childCount == 1)
+        click(R.id.history_new)
+        SystemClock.sleep(600)
+        check("侧栏里可以开新对话", session.chat.messages.isEmpty())
+        val stored = ChatStore(File(targetContext.filesDir, "chats")).loadAll().first { it.id == chat.id }
+        check("改名和编辑结果已保存", stored.title == "小红的对话" && stored.messages.size == 4)
+
+        ui { session.open(chat) }
+        ask("用 Java 写一个冒泡排序")
+        shot("code_reply")
+    }
+
+    private fun lastRow(fromEnd: Int): View {
+        val messages = activity.findViewById<android.widget.LinearLayout>(R.id.messages)
+        return messages.getChildAt(messages.childCount - 1 - fromEnd)
+    }
+
+    /** 相对于可见区域顶部的位置。 */
+    private fun top(row: View) = row.top - activity.findViewById<View>(R.id.scroll).scrollY
 
     private fun images() {
         ready()

@@ -7,6 +7,13 @@
         android:name="android.hardware.microphone"
         android:required="false" />
 
+    <!-- 朗读回复用的系统语音 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

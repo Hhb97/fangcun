@@ -14,24 +14,50 @@
         android:id="@+id/footer"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
+        android:orientation="vertical"
         android:visibility="gone">
 
         <TextView
             android:id="@+id/note"
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
+            android:layout_marginTop="6dp"
             android:textColor="@color/muted"
-            android:textSize="13sp" />
+            android:textSize="14sp" />
 
-        <ImageButton
-            android:id="@+id/copy"
-            style="@style/IconButton"
-            android:layout_marginEnd="-12dp"
-            android:contentDescription="@string/copy"
-            android:src="@drawable/ic_copy"
-            android:tint="@color/muted" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="-14dp"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/copy"
+                style="@style/IconButton"
+                android:contentDescription="@string/copy"
+                android:src="@drawable/ic_copy"
+                android:tint="@color/muted" />
+
+            <ImageButton
+                android:id="@+id/speak"
+                style="@style/IconButton"
+                android:contentDescription="@string/speak"
+                android:src="@drawable/ic_speak"
+                android:tint="@color/muted" />
+
+            <ImageButton
+                android:id="@+id/retry"
+                style="@style/IconButton"
+                android:contentDescription="@string/answer_again"
+                android:src="@drawable/ic_retry"
+                android:tint="@color/muted" />
+
+            <ImageButton
+                android:id="@+id/more"
+                style="@style/IconButton"
+                android:contentDescription="@string/more"
+                android:src="@drawable/ic_more"
+                android:tint="@color/muted" />
+        </LinearLayout>
     </LinearLayout>
 </LinearLayout>

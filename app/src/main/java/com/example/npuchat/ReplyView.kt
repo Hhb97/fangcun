@@ -1,5 +1,7 @@
 package com.example.npuchat
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -17,9 +19,28 @@ import com.example.npuchat.Markdown.Block
 /** 模型的回复：正文和代码块交替排列。生成过程中会反复调用 [show]，只更新变化的部分。 */
 class ReplyView(context: Context, attributes: AttributeSet?) : LinearLayout(context, attributes) {
     private var shown = emptyList<Block>()
+    private var waiting: ObjectAnimator? = null
 
     init {
         orientation = VERTICAL
+    }
+
+    /** 还没有输出时，一个圆点轻轻闪动。 */
+    fun showWaiting(label: String) {
+        showPlaceholder("●  $label")
+        val view = getChildAt(0)
+        view.contentDescription = label
+        waiting = ObjectAnimator.ofFloat(view, View.ALPHA, 1f, 0.35f).apply {
+            duration = 700
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        waiting?.cancel()
     }
 
     fun showPlaceholder(text: String) {
@@ -32,7 +53,7 @@ class ReplyView(context: Context, attributes: AttributeSet?) : LinearLayout(cont
 
     fun show(source: String, done: Boolean) {
         val blocks = Markdown.parse(source)
-        if (shown.isEmpty()) removeAllViews()
+        if (shown.isEmpty()) reset()
         blocks.forEachIndexed { index, block ->
             val old = shown.getOrNull(index)
             if (old != null && old::class != block::class) removeViews(index, childCount - index)
@@ -41,8 +62,9 @@ class ReplyView(context: Context, attributes: AttributeSet?) : LinearLayout(cont
                 is Block.Text -> {
                     val view = if (isNew) addText() else getChildAt(index) as TextView
                     if (isNew || old != block) {
-                        val bulletWidth = view.paint.measureText(Markdown.BULLET).toInt()
-                        view.text = Markdown.render(block.source, context.getColor(R.color.code_background), bulletWidth)
+                        view.text = Markdown.render(block.source, context.getColor(R.color.code_background)) {
+                            view.paint.measureText(it).toInt()
+                        }
                     }
                     if (done) view.setTextIsSelectable(true)
                 }
@@ -58,6 +80,8 @@ class ReplyView(context: Context, attributes: AttributeSet?) : LinearLayout(cont
     }
 
     private fun reset() {
+        waiting?.cancel()
+        waiting = null
         removeAllViews()
         shown = emptyList()
     }

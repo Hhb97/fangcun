@@ -9,7 +9,7 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 
-/** 从底部弹出的列表，用于选择模型和查看历史。 */
+/** 从底部弹出的列表，用于选择模型和添加内容。 */
 class Sheet(private val activity: Activity, title: String) : Dialog(activity, R.style.SheetTheme) {
     private val list: LinearLayout
 
@@ -43,7 +43,16 @@ class Sheet(private val activity: Activity, title: String) : Dialog(activity, R.
         list.addView(row)
     }
 
-    fun remove(row: View) = list.removeView(row)
+    fun option(icon: Int, title: String, onClick: () -> Unit) {
+        val row = layoutInflater.inflate(R.layout.sheet_option, list, false) as TextView
+        row.text = title
+        row.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
+        row.setOnClickListener {
+            dismiss()
+            onClick()
+        }
+        list.addView(row)
+    }
 
     fun empty(message: String) {
         findViewById<TextView>(R.id.sheet_empty).apply {

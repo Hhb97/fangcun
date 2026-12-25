@@ -7,7 +7,8 @@
 ## 功能
 
 - 文字、图片和语音提问，三者可以一起用
-- 自动保存对话，可以随时接着聊
+- 自动保存对话，可以随时接着聊，也可以搜索、改名
+- 编辑上一个问题重新回答，朗读或分享回复
 - 导入多个 `.litertlm` 模型并切换；通用模型可以选 GPU 或 CPU 运行
 - 对话超出上下文长度时，自动保留最近的内容继续
 - 检测到模型陷入重复时自动停止
@@ -46,7 +47,7 @@ $env:JAVA_TOOL_OPTIONS = "-Djdk.net.unixdomain.tmpdir=$env:USERPROFILE\.gradle"
 adb shell am instrument -w com.example.npuchat.test/com.example.npuchat.DeviceTest
 ```
 
-加上 `-e mode images` 或 `-e mode voice` 只测图片或语音。小米手机不允许应用自己从后台打开界面，运行后要手动打开应用，测试才会开始。
+加上 `-e mode images`、`-e mode voice` 或 `-e mode interactions` 只测图片、语音或界面交互。小米手机不允许应用自己从后台打开界面，运行后要手动打开应用，测试才会开始。
 
 ## 实现说明
 

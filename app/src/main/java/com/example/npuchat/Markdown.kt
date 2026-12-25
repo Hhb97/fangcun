@@ -20,6 +20,7 @@ object Markdown {
     private val partialFence = Regex("^\\s*`{1,2}$")
     private val heading = Regex("^#{1,6}\\s+(.*)$")
     private val bullet = Regex("^(\\s*)[*+-]\\s+(.*)$")
+    private val numbered = Regex("^(\\s*\\d+[.)]\\s+)(.*)$")
     private val inline = Regex("\\*\\*(.+?)\\*\\*|`([^`]+)`")
 
     /** 把正文和代码块分开。边生成边调用，所以没有结尾的代码块也算。 */
@@ -61,15 +62,27 @@ object Markdown {
         return blocks
     }
 
-    const val BULLET = "•  "
+    /** 去掉标记的纯文字，用于朗读。代码读出来没有意义，跳过。 */
+    fun plain(source: String): String = parse(source).joinToString("\n") { block ->
+        when (block) {
+            is Block.Code -> "（代码略）"
+            is Block.Text -> block.source.lines().joinToString("\n") { line ->
+                val content = heading.find(line)?.groupValues?.get(1) ?: bullet.find(line)?.groupValues?.get(2) ?: line
+                content.replace("**", "").replace("`", "")
+            }
+        }
+    }
 
-    /** [bulletWidth] 是 [BULLET] 的宽度，列表项换行后与文字对齐。 */
-    fun render(source: String, codeBackground: Int, bulletWidth: Int): CharSequence {
+    private const val BULLET = "•  "
+
+    /** [measure] 返回文字的显示宽度，用来让列表项换行后与文字对齐。 */
+    fun render(source: String, codeBackground: Int, measure: (String) -> Int): CharSequence {
         val out = SpannableStringBuilder()
         source.lines().forEachIndexed { index, line ->
             if (index > 0) out.append('\n')
             val title = heading.find(line)
             val item = bullet.find(line)
+            val number = numbered.find(line)
             when {
                 title != null -> {
                     val start = out.length
@@ -77,16 +90,19 @@ object Markdown {
                     out.setSpan(StyleSpan(Typeface.BOLD), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     out.setSpan(RelativeSizeSpan(1.1f), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
-                item != null -> {
-                    val start = out.length
-                    out.append(item.groupValues[1]).append(BULLET)
-                    out.inline(item.groupValues[2], codeBackground)
-                    out.setSpan(LeadingMarginSpan.Standard(0, bulletWidth), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                }
+                item != null -> out.listItem(item.groupValues[1] + BULLET, item.groupValues[2], codeBackground, measure)
+                number != null -> out.listItem(number.groupValues[1], number.groupValues[2], codeBackground, measure)
                 else -> out.inline(line, codeBackground)
             }
         }
         return out
+    }
+
+    private fun SpannableStringBuilder.listItem(marker: String, text: String, codeBackground: Int, measure: (String) -> Int) {
+        val start = length
+        append(marker)
+        inline(text, codeBackground)
+        setSpan(LeadingMarginSpan.Standard(0, measure(marker)), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
 
     private fun SpannableStringBuilder.inline(text: String, codeBackground: Int) {
@@ -94,7 +110,12 @@ object Markdown {
         inline.findAll(text).forEach { match ->
             append(text, from, match.range.first)
             val (bold, code) = match.destructured
-            if (bold.isNotEmpty()) span(bold, StyleSpan(Typeface.BOLD))
+            if (bold.isNotEmpty()) {
+                // 粗体里可能还有代码
+                val start = length
+                inline(bold, codeBackground)
+                setSpan(StyleSpan(Typeface.BOLD), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
             // 两侧的窄空格让底色不贴着文字
             else span("\u2009$code\u2009", TypefaceSpan("monospace"), RelativeSizeSpan(0.92f), BackgroundColorSpan(codeBackground))
             from = match.range.last + 1

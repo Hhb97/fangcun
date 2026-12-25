@@ -15,19 +15,31 @@ class Message(
     var done: Boolean = fromUser,
     val image: File? = null,
     val audio: File? = null,
-)
+) {
+    /** 没有正常说完：被停止、出错或达到上限。正常说完时 [note] 里是速度数据。 */
+    val interrupted get() = done && !fromUser && (text.isBlank() || (note.isNotEmpty() && !note.startsWith(STATS_PREFIX)))
+
+    companion object {
+        const val STATS_PREFIX = "首字"
+    }
+}
 
 class Chat(
     val id: String = UUID.randomUUID().toString(),
     val messages: MutableList<Message> = mutableListOf(),
     var updatedAt: Long = System.currentTimeMillis(),
+    var customTitle: String = "",
 ) {
-    /** 用第一句话当标题。 */
+    /** 没有改过名时，用第一句话当标题。 */
     val title: String
         get() {
+            if (customTitle.isNotEmpty()) return customTitle
             val first = messages.firstOrNull() ?: return ""
             return first.text.trim().lineSequence().first().take(60).ifEmpty { "语音对话" }
         }
+
+    fun matches(query: String) = title.contains(query, ignoreCase = true) ||
+        messages.any { it.text.contains(query, ignoreCase = true) }
 }
 
 /** 每个对话存成一个 JSON 文件。写入在后台按顺序进行，不会留下写了一半的文件。 */
@@ -72,6 +84,7 @@ class ChatStore(private val directory: File) {
     private fun toJson(chat: Chat) = JSONObject()
         .put("id", chat.id)
         .put("updatedAt", chat.updatedAt)
+        .put("title", chat.customTitle)
         .put("messages", JSONArray(chat.messages.map {
             JSONObject().put("fromUser", it.fromUser).put("text", it.text).put("note", it.note).put("done", it.done)
                 .putOpt("image", it.image?.path)
@@ -95,6 +108,7 @@ class ChatStore(private val directory: File) {
                 )
             },
             updatedAt = json.getLong("updatedAt"),
+            customTitle = json.optString("title"),
         )
     }
 

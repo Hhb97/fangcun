@@ -21,6 +21,7 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -39,9 +40,19 @@ class MainActivity : Activity(), ChatSession.Listener {
     private lateinit var scrollDown: View
     private lateinit var input: EditText
     private lateinit var send: ImageButton
+    private lateinit var history: HistoryDrawer
     private val rows = HashMap<Message, View>()
     private var dialog: Dialog? = null
     private var player: MediaPlayer? = null
+    private var speaking: Message? = null
+    private val speaker by lazy {
+        Speaker(applicationContext, onStopped = ::stopSpeaking) {
+            onError("无法朗读", "手机上没有可用的语音朗读服务，可以在系统设置里安装或启用。")
+        }
+    }
+
+    /** 本次提问的回复，见 [reserveSpace]。打开旧对话时为空。 */
+    private var latestReply: View? = null
 
     /** 停在底部时跟随新内容；用户往上翻时不打扰。 */
     private var following = true
@@ -58,24 +69,30 @@ class MainActivity : Activity(), ChatSession.Listener {
         @Suppress("DEPRECATION")
         session = lastNonConfigurationInstance as ChatSession? ?: ChatSession(applicationContext)
         session.listener = this
+        history = HistoryDrawer(this, session)
 
         findViewById<View>(R.id.new_chat).setOnClickListener { session.newChat() }
-        findViewById<View>(R.id.history).setOnClickListener { showHistory() }
+        findViewById<View>(R.id.history).setOnClickListener { history.open() }
         findViewById<View>(R.id.model).setOnClickListener { showModels() }
         findViewById<View>(R.id.setup_secondary).setOnClickListener { showModels() }
-        findViewById<View>(R.id.add_image).setOnClickListener(::showImageMenu)
+        findViewById<View>(R.id.add_image).setOnClickListener { showAttachments() }
+        findViewById<View>(R.id.editing_cancel).setOnClickListener { cancelEditing() }
         findViewById<View>(R.id.draft_remove).setOnClickListener { session.removeDraft() }
         findViewById<View>(R.id.record).setOnClickListener { record() }
         findViewById<View>(R.id.recording_cancel).setOnClickListener { session.cancelRecording() }
         findViewById<View>(R.id.recording_send).setOnClickListener {
-            following = true
             session.sendRecording(input.text.toString().trim())
         }
         send.setOnClickListener {
-            if (session.phase is Phase.Generating) session.stop() else submit(input.text.toString().ifBlank { if (session.draft != null) getString(R.string.describe_image) else "" })
+            val typed = input.text.toString()
+            when {
+                session.phase is Phase.Generating -> session.stop()
+                typed.isBlank() && session.draft != null -> submit(getString(R.string.describe_image))
+                else -> submit(typed)
+            }
         }
         input.addTextChangedListener(object : TextWatcher {
-            override fun afterTextChanged(s: Editable?) = updateSendButton()
+            override fun afterTextChanged(s: Editable?) = updateComposer()
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
         })
@@ -94,12 +111,23 @@ class MainActivity : Activity(), ChatSession.Listener {
     override fun onStop() {
         super.onStop()
         stopPlaying()
+        stopSpeaking()
         // 退到后台后系统不再提供声音，继续录没有意义
         if (!isChangingConfigurations) session.cancelRecording()
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            history.isOpen -> history.close()
+            session.editing -> cancelEditing()
+            else -> @Suppress("DEPRECATION") super.onBackPressed()
+        }
+    }
+
     override fun onDestroy() {
         dialog?.dismiss()
+        speaker.release()
         if (isChangingConfigurations) session.listener = null else session.release()
         super.onDestroy()
     }
@@ -114,13 +142,11 @@ class MainActivity : Activity(), ChatSession.Listener {
             is Phase.Importing -> "正在导入 ${phase.percent}%" to R.color.busy
             Phase.Loading -> "正在加载到 $target" to R.color.busy
             is Phase.LoadFailed -> "$target 加载失败" to R.color.error
-            is Phase.Ready -> {
-                val load = phase.loadMs?.let { " · 加载用时 %.1f 秒".format(it / 1000.0) }.orEmpty()
-                "$target 已就绪$load" to R.color.accent
-            }
-            Phase.Generating -> "$target 正在生成" to R.color.accent
+            is Phase.Ready, Phase.Generating -> "" to R.color.accent
         }
         findViewById<TextView>(R.id.title).text = session.model?.name ?: getString(R.string.app_name)
+        // 一切正常时只留模型名
+        findViewById<View>(R.id.status_row).setVisibleOrGone(text.isNotEmpty())
         findViewById<TextView>(R.id.status).text = text
         findViewById<ImageView>(R.id.status_dot).setColorFilter(getColor(color))
         findViewById<View>(R.id.new_chat).setVisibleOrGone(session.chat.messages.isNotEmpty())
@@ -128,8 +154,7 @@ class MainActivity : Activity(), ChatSession.Listener {
         findViewById<View>(R.id.add_image).setVisibleOrGone(session.model?.supportsImages == true)
 
         showSetup(phase)
-        updateEmptyState()
-        updateSendButton()
+        updateComposer()
 
         val busy = phase is Phase.Importing || phase is Phase.Loading || phase is Phase.Generating
         if (busy) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -139,6 +164,8 @@ class MainActivity : Activity(), ChatSession.Listener {
     override fun onChatChanged() {
         messages.removeAllViews()
         rows.clear()
+        latestReply = null
+        stopSpeaking()
         following = true
         scrollDown.setVisibleOrGone(false)
         session.chat.messages.forEach(::onMessageAdded)
@@ -150,13 +177,15 @@ class MainActivity : Activity(), ChatSession.Listener {
         findViewById<View>(R.id.draft).setVisibleOrGone(draft != null)
         findViewById<ImageView>(R.id.draft_image).setImageBitmap(draft?.let { BitmapFactory.decodeFile(it.path) })
         input.hint = getString(if (draft != null) R.string.describe_image else R.string.hint)
-        updateSendButton()
+        findViewById<View>(R.id.editing).setVisibleOrGone(session.editing)
+        updateComposer()
     }
 
     override fun onRecordingChanged() {
         val recording = session.recording
         findViewById<View>(R.id.recording).setVisibleOrGone(recording != null)
         findViewById<View>(R.id.typing).setVisibleOrGone(recording == null)
+        updateComposer()
         if (recording == null) return
         val seconds = recording.durationMs / 1000
         val full = seconds >= Recorder.MAX_SECONDS
@@ -178,8 +207,22 @@ class MainActivity : Activity(), ChatSession.Listener {
         val row = layoutInflater.inflate(layout, messages, false)
         rows[message] = row
         messages.addView(row)
-        if (!message.fromUser) {
+        if (message.fromUser) {
+            // 多了一轮，上一条“重试”不再适用，也不用再占位
+            latestReply?.minimumHeight = 0
+            latestReply = null
+            messages.children().forEach { it.findViewById<View>(R.id.retry)?.setVisibleOrGone(false) }
+            row.findViewById<View>(R.id.text).setOnLongClickListener { showQuestionMenu(it, message); true }
+        } else {
             row.findViewById<View>(R.id.copy).setOnClickListener { copy(message.text) }
+            row.findViewById<View>(R.id.speak).setOnClickListener { speak(message) }
+            row.findViewById<View>(R.id.retry).setOnClickListener { session.retry() }
+            row.findViewById<View>(R.id.more).setOnClickListener { showReplyMenu(it, message) }
+            if (!message.done) {
+                latestReply = row
+                following = true
+                hideKeyboard()
+            }
         }
         onMessageChanged(message)
     }
@@ -213,19 +256,23 @@ class MainActivity : Activity(), ChatSession.Listener {
         } else {
             // 回复的前一条就是提问
             val question = session.chat.messages.getOrNull(session.chat.messages.indexOf(message) - 1)
-            reply.showPlaceholder(
-                when {
-                    message.done -> "（没有回复内容）"
-                    question?.image != null -> "正在看图…"
-                    question?.audio != null -> "正在听…"
-                    else -> "正在思考…"
-                }
-            )
+            when {
+                message.done -> reply.showPlaceholder("（没有回复内容）")
+                question?.image != null -> reply.showWaiting("正在看图")
+                question?.audio != null -> reply.showWaiting("正在听")
+                else -> reply.showWaiting("正在思考")
+            }
         }
         if (message.done) {
             row.findViewById<View>(R.id.footer).setVisibleOrGone(true)
-            row.findViewById<TextView>(R.id.note).text = message.note
-            row.findViewById<View>(R.id.copy).setVisibleOrGone(message.text.isNotBlank())
+            row.findViewById<TextView>(R.id.note).apply {
+                text = message.note
+                setVisibleOrGone(message.interrupted && message.note.isNotEmpty())
+            }
+            val hasText = message.text.isNotBlank()
+            for (id in intArrayOf(R.id.copy, R.id.speak, R.id.more)) row.findViewById<View>(id).setVisibleOrGone(hasText)
+            row.findViewById<View>(R.id.retry)
+                .setVisibleOrGone(message.interrupted && message === session.chat.messages.last())
         }
     }
 
@@ -280,12 +327,12 @@ class MainActivity : Activity(), ChatSession.Listener {
         }
     }
 
-    private fun updateEmptyState() {
-        findViewById<View>(R.id.empty)
-            .setVisibleOrGone(session.phase is Phase.Ready && session.chat.messages.isEmpty())
-    }
+    private fun updateComposer() {
+        val fresh = session.phase is Phase.Ready && session.chat.messages.isEmpty()
+        findViewById<View>(R.id.empty).setVisibleOrGone(fresh)
+        findViewById<View>(R.id.suggestions)
+            .setVisibleOrGone(fresh && input.text.isBlank() && session.draft == null && session.recording == null)
 
-    private fun updateSendButton() {
         val generating = session.phase is Phase.Generating
         send.setImageResource(if (generating) R.drawable.ic_stop else R.drawable.ic_send)
         send.contentDescription = getString(if (generating) R.string.stop else R.string.send)
@@ -297,18 +344,20 @@ class MainActivity : Activity(), ChatSession.Listener {
     }
 
     private fun addSuggestions() {
-        val container = findViewById<LinearLayout>(R.id.empty_content)
+        val list = findViewById<LinearLayout>(R.id.suggestion_list)
         resources.getStringArray(R.array.suggestions).forEach { suggestion ->
             val view = TextView(this, null, 0, R.style.PrimaryButton).apply {
                 text = suggestion
+                textSize = 15f
                 gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(18), 0, dp(18), 0)
                 setBackgroundResource(R.drawable.button_outline)
                 setTextColor(getColor(R.color.text))
                 setOnClickListener { submit(suggestion) }
             }
             val params = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(48))
-            params.topMargin = dp(8)
-            container.addView(view, params)
+            params.marginEnd = dp(8)
+            list.addView(view, params)
         }
     }
 
@@ -319,11 +368,24 @@ class MainActivity : Activity(), ChatSession.Listener {
         }
         // 内容变长或键盘弹出时，视图大小会变
         val keepAtEnd = View.OnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (bottom - top != oldBottom - oldTop && following) scroll.post(::scrollToEnd)
+            if (bottom - top == oldBottom - oldTop) return@OnLayoutChangeListener
+            scroll.post(::reserveSpace)
+            if (following) scroll.post(::scrollToEnd)
         }
         messages.addOnLayoutChangeListener(keepAtEnd)
         scroll.addOnLayoutChangeListener(keepAtEnd)
         scrollDown.setOnClickListener { scroll.smoothScrollBy(0, distanceToEnd()) }
+    }
+
+    /**
+     * 刚提的问题停在屏幕顶部，回复在下面的空白里展开，写满一屏才开始滚动。
+     * 做法是让回复至少占满问题以下的空间。
+     */
+    private fun reserveSpace() {
+        val reply = latestReply ?: return
+        val question = messages.getChildAt(messages.indexOfChild(reply) - 1) ?: return
+        val space = (scroll.height - scroll.paddingBottom - question.height).coerceAtLeast(0)
+        if (reply.minimumHeight != space) reply.minimumHeight = space
     }
 
     private fun distanceToEnd() =
@@ -335,34 +397,17 @@ class MainActivity : Activity(), ChatSession.Listener {
         val message = text.trim()
         if (message.isEmpty() || session.phase !is Phase.Ready) return
         send.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-        following = true
+        // 点示例问题时保留已输入的内容
         if (message == input.text.toString().trim()) input.text.clear()
         session.send(message)
     }
 
-    private fun showHistory() {
-        val sheet = Sheet(this, "历史对话")
-        val chats = session.chats
-        if (chats.isEmpty()) sheet.empty("还没有对话。发出第一条消息后会自动保存。")
-        chats.forEach { chat ->
-            val now = System.currentTimeMillis()
-            val time = if (now - chat.updatedAt < DateUtils.MINUTE_IN_MILLIS) "刚刚"
-            else DateUtils.getRelativeTimeSpanString(chat.updatedAt, now, DateUtils.MINUTE_IN_MILLIS)
-            sheet.row(
-                title = chat.title,
-                detail = "$time · ${chat.messages.count { it.fromUser }} 个问题",
-                selected = chat.id == session.chat.id,
-                onDelete = { row ->
-                    confirmDelete("删除这个对话？", "“${chat.title}”会被永久删除，无法恢复。") {
-                        session.delete(chat)
-                        sheet.remove(row)
-                    }
-                },
-                onClick = { session.open(chat) },
-            )
-        }
-        showDialog(sheet)
+    private fun hideKeyboard() {
+        input.clearFocus()
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(input.windowToken, 0)
     }
+
+    private fun LinearLayout.children() = (0 until childCount).map(::getChildAt)
 
     private fun showModels() {
         val sheet = Sheet(this, "选择模型")
@@ -410,6 +455,7 @@ class MainActivity : Activity(), ChatSession.Listener {
 
     private fun record() {
         stopPlaying()
+        stopSpeaking()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) session.startRecording()
         else requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD)
     }
@@ -422,6 +468,7 @@ class MainActivity : Activity(), ChatSession.Listener {
 
     /** 再点一次停止。 */
     private fun play(audio: File) {
+        stopSpeaking()
         val wasPlaying = player != null
         stopPlaying()
         if (wasPlaying) return
@@ -440,21 +487,81 @@ class MainActivity : Activity(), ChatSession.Listener {
         player = null
     }
 
-    private fun showImageMenu(anchor: View) {
-        PopupMenu(this, anchor).apply {
-            menu.add(R.string.take_photo).setOnMenuItemClickListener {
-                val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-                    .putExtra(MediaStore.EXTRA_OUTPUT, session.cameraUri())
-                    .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                launch(intent, TAKE_PHOTO)
-            }
-            menu.add(R.string.choose_image).setOnMenuItemClickListener {
-                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Intent(MediaStore.ACTION_PICK_IMAGES)
-                else Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                launch(intent.setType("image/*"), PICK_IMAGE)
+    private fun showAttachments() {
+        val sheet = Sheet(this, getString(R.string.add_image))
+        sheet.option(R.drawable.ic_camera, getString(R.string.take_photo)) {
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                .putExtra(MediaStore.EXTRA_OUTPUT, session.cameraUri())
+                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            launch(intent, TAKE_PHOTO)
+        }
+        sheet.option(R.drawable.ic_image, getString(R.string.choose_image)) {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Intent(MediaStore.ACTION_PICK_IMAGES)
+            else Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            launch(intent.setType("image/*"), PICK_IMAGE)
+        }
+        showDialog(sheet)
+    }
+
+    /** 长按自己的消息。只有最后一个问题能改，改了会重新回答。 */
+    private fun showQuestionMenu(anchor: View, message: Message) {
+        PopupMenu(this, anchor, Gravity.END).apply {
+            menu.add(R.string.copy_code).setOnMenuItemClickListener { copy(message.text); true }
+            if (session.phase is Phase.Ready && message === session.chat.messages.lastOrNull { it.fromUser }) {
+                menu.add(R.string.edit).setOnMenuItemClickListener { edit(message); true }
             }
             show()
         }
+    }
+
+    private fun edit(message: Message) {
+        session.editing = true
+        input.setText(message.text)
+        input.setSelection(input.text.length)
+        input.requestFocus()
+        getSystemService(InputMethodManager::class.java).showSoftInput(input, 0)
+    }
+
+    private fun cancelEditing() {
+        session.editing = false
+        input.text.clear()
+    }
+
+    private fun showReplyMenu(anchor: View, message: Message) {
+        PopupMenu(this, anchor).apply {
+            menu.add(R.string.share).setOnMenuItemClickListener {
+                val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, message.text.trim())
+                startActivity(Intent.createChooser(intent, null))
+                true
+            }
+            if (message.note.startsWith(Message.STATS_PREFIX)) menu.add(message.note).isEnabled = false
+            show()
+        }
+    }
+
+    /** 再点一次停止。 */
+    private fun speak(message: Message) {
+        val previous = speaking
+        stopSpeaking()
+        if (previous === message) return
+        stopPlaying()
+        speaking = message
+        updateSpeakButton(message)
+        speaker.speak(Markdown.plain(message.text))
+    }
+
+    private fun stopSpeaking() {
+        val message = speaking ?: return
+        speaking = null
+        speaker.stop()
+        updateSpeakButton(message)
+    }
+
+    private fun updateSpeakButton(message: Message) {
+        val button = rows[message]?.findViewById<ImageButton>(R.id.speak) ?: return
+        val active = speaking === message
+        button.setImageResource(if (active) R.drawable.ic_stop else R.drawable.ic_speak)
+        button.contentDescription = getString(if (active) R.string.stop_speaking else R.string.speak)
     }
 
     private fun launch(intent: Intent, requestCode: Int): Boolean {
