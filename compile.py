@@ -1,4 +1,4 @@
-"""编译 Gemma 4 E2B 的文字部分，让它在天机 9500 的 NPU 上运行。只能在 Linux x86-64 上用。"""
+"""编译 Gemma 4 E2B 的文字部分，让它在天玑 9500 的 NPU 上运行。只能在 Linux x86-64 上用。"""
 import collections
 import hashlib
 import logging

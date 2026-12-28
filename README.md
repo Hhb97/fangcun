@@ -1,4 +1,4 @@
-# 编译天机 9500（MT6993）NPU 版的 Gemma 4 E2B
+# 编译天玑 9500（MT6993）NPU 版的 Gemma 4 E2B
 
 这个分支只有编译脚本，不含方寸的代码。推送后由 GitHub Actions 自动运行：
 
@@ -20,7 +20,7 @@ python merge.py gemma-4-E2B-it_MediaTek_MT6993.litertlm gemma-4-E2B-it.litertlm 
 
 ## 实测
 
-红米 K90 Max（天机 9500，Android 17），LiteRT-LM 0.21.0，拼接后的文件，与通用版在 CPU 上交替测试：
+红米 K90 Max（天玑 9500，Android 17），LiteRT-LM 0.21.0，拼接后的文件，与通用版在 CPU 上交替测试：
 
 | | NPU | CPU |
 |---|---|---|
