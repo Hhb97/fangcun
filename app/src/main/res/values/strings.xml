@@ -49,6 +49,9 @@
     <string name="compact_now">立即压缩</string>
     <string name="context_title">上下文</string>
     <string name="summary_title">对话摘要</string>
+    <string name="rereading">正在重读前面的对话</string>
+    <string name="clear_history">清空全部历史</string>
+    <string name="clear">清空</string>
     <string name="retry">重新加载</string>
     <string-array name="suggestions">
         <item>用三句话介绍一下你自己</item>

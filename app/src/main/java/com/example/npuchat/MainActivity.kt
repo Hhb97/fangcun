@@ -104,6 +104,7 @@ class MainActivity : Activity(), ChatSession.Listener {
         })
         findViewById<View>(R.id.ball).setOnClickListener { toggleBall() }
         findViewById<View>(R.id.context).setOnClickListener { showContext() }
+        input.setOnFocusChangeListener { _, focused -> if (focused) session.prepareNow() }
         addSuggestions()
         setUpScrolling()
 
@@ -172,7 +173,8 @@ class MainActivity : Activity(), ChatSession.Listener {
             Phase.Loading -> "正在加载到 $target" to R.color.busy
             is Phase.LoadFailed -> "$target 加载失败" to R.color.error
             Phase.Compacting -> "正在压缩前面的对话" to R.color.busy
-            is Phase.Ready, Phase.Generating -> "" to R.color.accent
+            is Phase.Ready, Phase.Generating ->
+                (if (session.currentReading != null) getString(R.string.rereading) else "") to R.color.busy
         }
         onContextChanged()
         findViewById<TextView>(R.id.title).text = session.model?.name ?: getString(R.string.app_name)
@@ -180,6 +182,7 @@ class MainActivity : Activity(), ChatSession.Listener {
         findViewById<View>(R.id.status_row).setVisibleOrGone(text.isNotEmpty())
         findViewById<TextView>(R.id.status).text = text
         findViewById<ImageView>(R.id.status_dot).setColorFilter(getColor(color))
+        findViewById<ReadingBar>(R.id.reading).reading = session.currentReading
         findViewById<View>(R.id.new_chat).setVisibleOrGone(session.chat.messages.isNotEmpty())
 
         findViewById<View>(R.id.add_image).setVisibleOrGone(session.model?.supportsImages == true)
@@ -334,6 +337,8 @@ class MainActivity : Activity(), ChatSession.Listener {
             when {
                 message.done -> reply.showPlaceholder("（没有回复内容）")
                 session.compacting -> reply.showWaiting("正在压缩前面的对话")
+                session.rereading || session.preparing == session.chat.id -> reply.showWaiting(getString(R.string.rereading))
+                session.preparing != null -> reply.showWaiting("正在等上一个对话读完")
                 question?.image != null -> reply.showWaiting("正在看图")
                 question?.audio != null -> reply.showWaiting("正在听")
                 else -> reply.showWaiting("正在思考")

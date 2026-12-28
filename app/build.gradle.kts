@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.npuchat"
         minSdk = 31
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.2.1"
+        versionCode = 6
+        versionName = "1.2.2"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "com.example.npuchat.DeviceTest"
     }

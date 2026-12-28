@@ -38,6 +38,8 @@ class Chat private constructor(
     var summarized: Int,
     /** 上下文已用的长度，还没有回复过时为 0。 */
     var usedTokens: Int,
+    /** 离开时预先写好的摘要，概括了到那时为止的全部内容。隔很久再打开时用它代替全文，接着聊就作废。 */
+    var digest: String,
 ) {
     constructor(
         id: String = UUID.randomUUID().toString(),
@@ -47,7 +49,8 @@ class Chat private constructor(
         summary: String = "",
         summarized: Int = 0,
         usedTokens: Int = 0,
-    ) : this(id, lazyOf(messages), "", updatedAt, customTitle, summary, summarized, usedTokens)
+        digest: String = "",
+    ) : this(id, lazyOf(messages), "", updatedAt, customTitle, summary, summarized, usedTokens, digest)
 
     val messages: MutableList<Message> get() = content.value
     val loaded: Boolean get() = content.isInitialized()
@@ -74,10 +77,10 @@ class Chat private constructor(
     internal companion object {
         fun stored(
             id: String, heading: String, updatedAt: Long, customTitle: String, summary: String, summarized: Int, usedTokens: Int,
-            load: (Chat) -> MutableList<Message>,
+            digest: String, load: (Chat) -> MutableList<Message>,
         ): Chat {
             lateinit var chat: Chat
-            chat = Chat(id, lazy { load(chat) }, heading, updatedAt, customTitle, summary, summarized, usedTokens)
+            chat = Chat(id, lazy { load(chat) }, heading, updatedAt, customTitle, summary, summarized, usedTokens, digest)
             return chat
         }
     }
@@ -99,18 +102,23 @@ class ChatStore(
         runCatching { importLegacy() }.onFailure { Log.e(TAG, "Could not import old chats, will retry next time", it) }
     }
 
-    private class Helper(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 1) {
+    private class Helper(context: Context, name: String) : SQLiteOpenHelper(context, name, null, 2) {
         init {
             setWriteAheadLoggingEnabled(true)
         }
 
-        override fun onConfigure(db: SQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
+        override fun onConfigure(db: SQLiteDatabase) {
+            db.setForeignKeyConstraintsEnabled(true)
+            // 删除时用零覆盖，不在数据库文件里留下残余内容
+            db.pragma("secure_delete = ON")
+        }
 
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 """CREATE TABLE chats (
                     id TEXT PRIMARY KEY, heading TEXT NOT NULL, title TEXT NOT NULL, updated_at INTEGER NOT NULL,
-                    summary TEXT NOT NULL, summarized INTEGER NOT NULL, used_tokens INTEGER NOT NULL
+                    summary TEXT NOT NULL, summarized INTEGER NOT NULL, used_tokens INTEGER NOT NULL,
+                    digest TEXT NOT NULL DEFAULT ''
                 )"""
             )
             db.execSQL(
@@ -123,17 +131,19 @@ class ChatStore(
             db.execSQL("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         }
 
-        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            if (oldVersion < 2) db.execSQL("ALTER TABLE chats ADD COLUMN digest TEXT NOT NULL DEFAULT ''")
+        }
     }
 
     /** 按最近使用排序，只读标题等信息。 */
     fun loadAll(): List<Chat> = database.readableDatabase
-        .rawQuery("SELECT id, heading, updated_at, title, summary, summarized, used_tokens FROM chats ORDER BY updated_at DESC", null).use { row ->
+        .rawQuery("SELECT id, heading, updated_at, title, summary, summarized, used_tokens, digest FROM chats ORDER BY updated_at DESC", null).use { row ->
             List(row.count) {
                 row.moveToNext()
                 Chat.stored(
                     row.getString(0), row.getString(1), row.getLong(2), row.getString(3),
-                    row.getString(4), row.getInt(5), row.getInt(6), ::loadMessages,
+                    row.getString(4), row.getInt(5), row.getInt(6), row.getString(7), ::loadMessages,
                 )
             }
         }
@@ -186,13 +196,29 @@ class ChatStore(
 
     /** 连同图片和语音一起删除，保留的旧文件里的那份也删。 */
     fun delete(chat: Chat) = write("delete chat") { db ->
-        val files = db.rawQuery("SELECT image, audio FROM messages WHERE chat_id = ?", arrayOf(chat.id)).use { row ->
-            generateSequence { if (row.moveToNext()) listOfNotNull(row.getString(0), row.getString(1)) else null }.flatten().toList()
-        }
+        val files = attachments(db, "WHERE chat_id = ?", arrayOf(chat.id))
         db.delete("chats", "id = ?", arrayOf(chat.id))
-        files.forEach { File(it).delete() }
+        files.forEach { it.delete() }
         LegacyChats.delete(legacy, chat.id)
+    }.also { clearLog() }
+
+    /** 删除全部对话、图片、语音和保留的旧文件。 */
+    fun deleteAll() = write("delete all chats") { db ->
+        val files = attachments(db, "", emptyArray())
+        db.delete("chats", null, null)
+        files.forEach { it.delete() }
+        LegacyChats.deleteAll(legacy)
+    }.also { clearLog() }
+
+    /** 日志文件里还有删除之前的内容，合并后清空。 */
+    private fun clearLog() = writer.execute {
+        runCatching { database.writableDatabase.pragma("wal_checkpoint(TRUNCATE)") }.onFailure { Log.w(TAG, "Could not clear the log", it) }
     }
+
+    private fun attachments(db: SQLiteDatabase, where: String, arguments: Array<String>): List<File> =
+        db.rawQuery("SELECT image, audio FROM messages $where", arguments).use { row ->
+            generateSequence { if (row.moveToNext()) listOfNotNull(row.getString(0), row.getString(1)) else null }.flatten().map(::File).toList()
+        }
 
     /** 等写完再关闭，供测试使用。 */
     fun close() {
@@ -269,6 +295,7 @@ class ChatStore(
         put("summary", chat.summary)
         put("summarized", chat.summarized)
         put("used_tokens", chat.usedTokens)
+        put("digest", chat.digest)
     }
 
     private fun values(message: Message) = ContentValues().apply {
@@ -284,6 +311,9 @@ class ChatStore(
         private const val TAG = "NpuChat"
         private const val IMPORTED = "imported_json"
         const val INTERRUPTED = "应用关闭，回复中断"
+
+        /** 这些语句会返回结果，不能用 execSQL。 */
+        private fun SQLiteDatabase.pragma(statement: String) = rawQuery("PRAGMA $statement", null).use { it.moveToFirst() }
         private var instance: ChatStore? = null
 
         /** 整个应用共用一个，不关闭：界面退出后可能还有回复要保存。在主线程调用。 */

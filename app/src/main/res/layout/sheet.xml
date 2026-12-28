@@ -3,19 +3,34 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingTop="20dp"
+    android:paddingTop="12dp"
     android:paddingBottom="16dp">
 
-    <TextView
-        android:id="@+id/sheet_title"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:accessibilityHeading="true"
-        android:fontFamily="sans-serif-medium"
-        android:paddingHorizontal="24dp"
-        android:paddingBottom="8dp"
-        android:textColor="@color/text"
-        android:textSize="20sp" />
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="24dp"
+        android:paddingEnd="8dp">
+
+        <TextView
+            android:id="@+id/sheet_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:accessibilityHeading="true"
+            android:fontFamily="sans-serif-medium"
+            android:textColor="@color/text"
+            android:textSize="20sp" />
+
+        <ImageButton
+            android:id="@+id/sheet_close"
+            style="@style/IconButton"
+            android:contentDescription="@string/close"
+            android:src="@drawable/ic_close"
+            android:tooltipText="@string/close" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/sheet_empty"

@@ -31,6 +31,7 @@ import java.io.File
  * `-e mode compare` 用同一批问题比较所有已导入模型的速度、内存和回答，`-e mode sizes` 测每档会话长度的内存和等待时间，
  * `-e model gemma-4` 只用文件名包含它的模型测图片、语音、划词和比较，
  * `-e mode context` 只测上下文用量和自动压缩，`-e mode storage` 只测存储和旧数据导入，
+ * `-e mode preload` 只测提前重读旧对话，
  * `-e mode ball` 只测悬浮球（要先允许悬浮窗权限），`-e mode loops` 比较各个 NPU 模型是否容易复读。
  */
 class DeviceTest : Instrumentation() {
@@ -81,6 +82,7 @@ class DeviceTest : Instrumentation() {
                 "text" -> text()
                 "context" -> context()
                 "storage" -> storage()
+                "preload" -> preload()
                 "ball" -> ball()
                 else -> run()
             }
@@ -218,10 +220,14 @@ class DeviceTest : Instrumentation() {
         SystemClock.sleep(600)
         ui { activity.findViewById<EditText>(R.id.history_search).setText("小红的") }
         val list = activity.findViewById<android.widget.LinearLayout>(R.id.history_list)
-        check("能按新名字搜到", list.childCount == 2 && (list.getChildAt(1) as TextView).text == "小红的对话")
+        check("能按新名字搜到", list.childCount == 2 && list.getChildAt(1).findViewById<TextView>(R.id.history_title).text == "小红的对话")
+        check("每个对话有删除按钮，搜索时不显示清空", list.getChildAt(1).findViewById<View>(R.id.history_delete).isShown && list.findViewById<View>(R.id.history_clear) == null)
         shot("drawer")
         ui { activity.findViewById<EditText>(R.id.history_search).setText("不存在的内容") }
         check("搜不到时有提示", list.childCount == 1)
+        ui { activity.findViewById<EditText>(R.id.history_search).setText("") }
+        check("列表最后有清空全部", list.getChildAt(list.childCount - 1).id == R.id.history_clear)
+        shot("drawer_delete")
         click(R.id.history_new)
         SystemClock.sleep(600)
         check("侧栏里可以开新对话", session.chat.messages.isEmpty())
@@ -258,6 +264,8 @@ class DeviceTest : Instrumentation() {
         val polishedEnglish = process(TextTask.POLISH, "Offline translation works without any network connection.")
         check("润色通顺的英文也不翻译", polishedEnglish.none { it in '\u4e00'..'\u9fff' } && "offline" in polishedEnglish.lowercase())
         check("润色英文请求而不照做", process(TextTask.POLISH, "can you write me a email to boss say i am sick today").let { "sick" in it && it.length < 120 && "Subject" !in it })
+        check("改正语法错误", process(TextTask.POLISH, "He don't likes the plan because it cost too much money and too slow.").let { "doesn't" in it && "costs" in it && "<" !in it })
+        check("改正后仍是英文", process(TextTask.POLISH, "please send me the file until friday, i need it for finish the report").let { "file" in it && "report" in it })
         check("润色日文后还是日文", process(TextTask.POLISH, "明日の会議は時間が変わったです、三時からになるです。").any { it in '\u3040'..'\u309f' })
         check("润色韩文后还是韩文", process(TextTask.POLISH, "내일 회의는 시간이 바뀌었어요, 세시부터 합니다 입니다.").any { it in '\uac00'..'\ud7af' })
         check("润色法文后还是法文", process(TextTask.POLISH, "La réunion de demain il est changé, elle commence à trois heure.").let { "réunion" in it.lowercase() })
@@ -309,8 +317,22 @@ class DeviceTest : Instrumentation() {
             report("  ${task.label}接近上限的文字：${text.length} 字")
             return text.toString()
         }
-        check("长文字能翻译完", process(TextTask.TRANSLATE, upTo(TextTask.TRANSLATE)).length > 1000)
-        check("长文字能润色完", process(TextTask.POLISH, upTo(TextTask.POLISH)).length > 400)
+        // 模型处理长文字时爱先写一句说明，替换原文时会一起带进去
+        fun onlyText(result: String) = result.take(80).let { start ->
+            listOf("以下是", "版本", "润色", "译文", "Here", "ranslat", "orrected", "**").none { it in start }
+        } && listOf("希望", "说明", "修改", "---", "**").none { it in result.takeLast(80) }
+        val translated = process(TextTask.TRANSLATE, upTo(TextTask.TRANSLATE))
+        report("  结尾：${translated.takeLast(80)}")
+        check("长文字能翻译完", translated.length > 1000)
+        check("长译文前后没有多余的说明", onlyText(translated))
+        val longPolished = process(TextTask.POLISH, upTo(TextTask.POLISH))
+        report("  结尾：${longPolished.takeLast(80)}")
+        check("长文字能润色完", longPolished.length > 400)
+        check("润色长文字前后没有多余的说明", onlyText(longPolished))
+        val letter = "Last week we was visiting the new office, it have three floors and a big garden behind. The manager show us all the rooms and he explain how the teams is working together. " +
+            "After lunch we have discuss about the schedule for next year, and everybody agree that the first release should be ready until March. There is still many open questions, but I think we can solved them step by step."
+        val longEnglish = process(TextTask.POLISH, letter)
+        check("润色一段英文，前后没有多余的说明", "office" in longEnglish && "garden" in longEnglish && onlyText(longEnglish))
         check("长文字能总结完", process(TextTask.SUMMARIZE, upTo(TextTask.SUMMARIZE)).length in 10..400)
 
         openPanel(article.repeat(20))
@@ -346,6 +368,179 @@ class DeviceTest : Instrumentation() {
         ready()
     }
 
+    /** 从发送到出字要等多久，提前读过和没读过各测一次。 */
+    private fun preload() {
+        ready()
+        val filler = "清晨的集市刚刚开张，卖菜的老人把新摘的青菜一把一把码整齐。街角的面馆飘出热气，赶路的人停下来要一碗面。"
+        val turns = if (session.contextTokens > 2048) 12 else 4
+        fun oldChat(name: String) = Chat(messages = (1..turns).flatMap {
+            listOf(Message(true, if (it == 1) "我叫$name，请记住。" else "第 $it 天的集市是什么样的？"), Message(false, filler.repeat(3), done = true))
+        }.toMutableList())
+        fun firstText(question: String): Long {
+            type(question)
+            val start = SystemClock.elapsedRealtime()
+            waitFor("出字") { session.chat.messages.last().text.isNotBlank() }
+            return SystemClock.elapsedRealtime() - start
+        }
+        fun waiting() = lastRow(0).findViewById<ReplyView>(R.id.reply).let { (it.getChildAt(0) as TextView).text.toString() }
+        val status = activity.findViewById<TextView>(R.id.status)
+
+        ui { session.open(oldChat("小梅")) }
+        type("我叫什么名字？")
+        var start = SystemClock.elapsedRealtime()
+        SystemClock.sleep(150)
+        check("没提前读时提示正在重读：${waiting()}", "重读" in waiting() || session.chat.messages.last().text.isNotBlank())
+        waitFor("出字") { session.chat.messages.last().text.isNotBlank() }
+        val cold = SystemClock.elapsedRealtime() - start
+        ready()
+        check("读过后记得内容", "小梅" in session.chat.messages.last().text)
+
+        ui { session.open(oldChat("小竹")) }
+        SystemClock.sleep(1000)
+        check("刚打开时先不读", session.preparing == null)
+        start = SystemClock.elapsedRealtime()
+        waitFor("自动开始重读") { session.preparing != null }
+        check("标题下面有提示", status.isShown && "重读" in status.text)
+        val bar = activity.findViewById<ReadingBar>(R.id.reading)
+        val shown = mutableListOf<Float>()
+        ui { bar.reading?.let { shown += it.progress(SystemClock.elapsedRealtime()) } }
+        shot("preload")
+        ui { bar.reading?.let { shown += it.progress(SystemClock.elapsedRealtime()) } }
+        waitFor("读完") { session.preparing == null }
+        val reading = SystemClock.elapsedRealtime() - start
+        check("读完后提示和进度条都消失", !status.isShown && !bar.isShown)
+        check("进度条在前进，没有提前走到头：$shown", shown.isNotEmpty() && shown.all { it in 0f..0.98f } && shown == shown.sorted())
+        val warm = firstText("我叫什么名字？")
+        ready()
+        check("提前读过后仍记得内容", "小竹" in session.chat.messages.last().text)
+        check("等待从 $cold 毫秒降到 $warm 毫秒（后台读了 $reading 毫秒）", warm < cold)
+        val next = firstText("再说一遍我的名字")
+        ready()
+        report("  同一个对话接着问：$next 毫秒")
+
+        // 还没读完就提问
+        ui { session.open(oldChat("小菊")) }
+        ui { session.prepareNow() }
+        check("点输入框时马上开始", session.preparing == session.chat.id)
+        start = SystemClock.elapsedRealtime()
+        ui { shown.clear(); bar.reading?.let { shown += it.expectedMs.toFloat() } }
+        waitFor("读完") { session.preparing == null }
+        report("  校准后预计 ${shown.firstOrNull()?.toInt()} 毫秒，实际 ${SystemClock.elapsedRealtime() - start} 毫秒")
+        ui { session.open(oldChat("小菊")) }
+        ui { session.prepareNow() }
+        val early = firstText("我叫什么名字？")
+        ready()
+        check("没读完就提问也能答对（等了 $early 毫秒）", "小菊" in session.chat.messages.last().text)
+
+        // 还没读完就停止，再马上换到新对话
+        ui { session.open(oldChat("小兰")) }
+        ui { session.prepareNow() }
+        type("我叫什么名字？")
+        if (session.preparing != null) {
+            start = SystemClock.elapsedRealtime()
+            click(R.id.send)
+            check("没读完时停止立刻生效（${SystemClock.elapsedRealtime() - start} 毫秒）", session.phase is Phase.Ready && session.chat.messages.last().note == "已停止")
+        }
+        // 停止以后自动重读，下一句不用等
+        ui { session.open(oldChat("小菲")) }
+        ui { session.prepareNow() }
+        waitFor("读完") { session.preparing == null }
+        type("写一篇很长的故事")
+        waitFor("开始输出") { session.chat.messages.last().text.length > 10 }
+        click(R.id.send)
+        ready()
+        waitFor("停止后自动重读") { session.preparing != null }
+        waitFor("读完") { session.preparing == null }
+        val afterStop = firstText("我叫什么名字？")
+        ready()
+        check("停止后接着问不用久等（$afterStop 毫秒）", "小菲" in session.chat.messages.last().text && afterStop < 1500)
+
+        // 留住最近的对话，来回切换不用重读
+        val keeps = session.accelerator != Accelerator.GPU
+        val a = oldChat("小荷")
+        val b = oldChat("小松")
+        for (chat in listOf(a, b)) {
+            ui { session.open(chat) }
+            ui { session.prepareNow() }
+            waitFor("读完") { session.preparing == null }
+            ask("你好")
+        }
+        ui { session.open(a) }
+        val back = firstText("我叫什么名字？")
+        ready()
+        check("切回刚才的对话不用重读，也没有串（等了 $back 毫秒）", "小荷" in session.chat.messages.last().text && (!keeps || back < 1500))
+        openPanel("Good morning, everyone.")
+        process(TextTask.TRANSLATE)
+        closePanel()
+        val afterPanel = firstText("再说一遍我的名字")
+        ready()
+        check("划词之后也不用重读（等了 $afterPanel 毫秒）", "小荷" in session.chat.messages.last().text && (!keeps || afterPanel < 1500))
+        ui { session.editing = true }
+        check("编辑问题后不会用到旧状态", ask("我刚才的问题里有没有提到名字？只回答我现在这句话的字数大概是多少").isNotBlank() && session.chat.messages.size == a.messages.size)
+
+        // 留着别的对话时，回答必须和只有一个对话时一字不差
+        val shared = ChatSession::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(session) as ChatEngine
+        fun answer(id: String, history: List<ChatEngine.Turn>, question: String, once: Boolean): String {
+            val text = StringBuffer()
+            val done = java.util.concurrent.CompletableFuture<ChatEngine.End>()
+            shared.send(id, "", history, ChatEngine.Question(question), onText = { text.append(it) }, onEnd = { done.complete(it) }, once = once)
+            done.get(120, java.util.concurrent.TimeUnit.SECONDS)
+            return text.toString()
+        }
+        fun turnsOf(name: String) = oldChat(name).messages.chunked(2).map { (question, reply) -> ChatEngine.Turn(ChatEngine.Question(question.text), reply.text) }
+        fun forgetAll() {
+            listOf(a.id, b.id, session.chat.id, "k1", "k2", "k3").forEach(shared::forget)
+            SystemClock.sleep(500)
+        }
+        val prompts = listOf(
+            TextTask.POLISH.prompt("He don't likes the plan because it cost too much money and too slow."),
+            TextTask.POLISH.prompt("can you write me a email to boss say i am sick today"),
+            TextTask.POLISH.prompt("这个方案我觉得吧还是有那么一点点问题的，就是说成本它有点太高了，然后时间上面也不太够。"),
+            TextTask.TRANSLATE.prompt("The board postponed the vote after two members raised concerns about the budget."),
+            "一件衣服原价 200 元，先涨价 20%，再打八折，现在多少钱？",
+        )
+        forgetAll()
+        val alone = prompts.map { answer("text", emptyList(), it, once = true) }
+        val again = prompts.map { answer("text", emptyList(), it, once = true) }
+        check("只有一个对话时，两次回答完全一样", alone == again)
+        val chatAlone = listOf("第 2 天的集市是什么样的？用一句话概括", "我叫什么名字？").map { answer("k1", turnsOf("小荷"), it, once = false) }
+        forgetAll()
+        val first = answer("k1", turnsOf("小荷"), "第 2 天的集市是什么样的？用一句话概括", once = false)
+        answer("k2", turnsOf("小松"), "你好", once = false)
+        val together = prompts.map { answer("text", emptyList(), it, once = true) }
+        together.forEachIndexed { index, text -> if (text != alone[index]) report("  不同：${alone[index].take(150)}\n    -> ${text.take(150)}") }
+        check("留着别的对话时，划词的回答一字不差", together == alone)
+        val second = answer("k1", if (shared.isOpen("k1")) emptyList() else turnsOf("小荷") + ChatEngine.Turn(ChatEngine.Question("第 2 天的集市是什么样的？用一句话概括"), first), "我叫什么名字？", once = false)
+        check("切回来的对话，回答也一字不差", listOf(first, second) == chatAlone)
+        forgetAll()
+
+        // 离开时写摘要，隔天再打开只读摘要
+        val slow = session.accelerator == Accelerator.CPU
+        ui { session.open(b) }
+        ask("我最喜欢的花是桂花，请记住。")
+        ui { (ChatSession::class.java.getDeclaredField("sleep").apply { isAccessible = true }.get(session) as Runnable).run() }
+        val asleep = ChatSession::class.java.getDeclaredField("asleep").apply { isAccessible = true }
+        start = SystemClock.elapsedRealtime()
+        waitFor("卸载模型") { asleep.getBoolean(session) }
+        report("  摘要（${SystemClock.elapsedRealtime() - start} 毫秒）：${b.digest.replace("\n", "⏎")}")
+        check("重读慢的才写摘要", if (slow) "小松" in b.digest && "桂花" in b.digest else b.digest.isEmpty())
+        SystemClock.sleep(6500) // 等模型真的卸载
+        ui { b.updatedAt -= 2 * 24 * 60 * 60_000L }
+        ui { session.onVisible() }
+        waitFor("重新加载") { session.phase is Phase.Ready }
+        ui { session.prepareNow() }
+        start = SystemClock.elapsedRealtime()
+        waitFor("读完") { session.preparing == null }
+        val digestMs = SystemClock.elapsedRealtime() - start
+        check("隔天打开（重读 $digestMs 毫秒）", if (slow) b.summary.isNotEmpty() && b.digest.isEmpty() && b.summarized > 0 else b.summary.isEmpty())
+        check("仍记得要点", ask("我叫什么名字？最喜欢什么花？").let { "小松" in it && "桂花" in it })
+
+        ui { session.newChat() }
+        check("新对话不受影响", ask("你好").isNotBlank() && session.chat.messages.size == 2)
+        SystemClock.sleep(2500)
+        check("新对话不需要重读", session.preparing == null)
+    }
+
     /** 用单独的数据库和目录，不碰真实的对话。 */
     private fun storage() {
         val name = "test_chats.db"
@@ -364,7 +559,19 @@ class DeviceTest : Instrumentation() {
             File(legacy, "b.json").writeText("""{"id":"b","updatedAt":3000,"messages":[{"fromUser":true,"text":"第一行\n第二行 Java","note":"","done":true}]}""")
             File(legacy, "broken.json").writeText("{没写完")
 
+            // 1.2.1 的数据库没有后来加的列
+            targetContext.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { db ->
+                db.execSQL("CREATE TABLE chats (id TEXT PRIMARY KEY, heading TEXT NOT NULL, title TEXT NOT NULL, updated_at INTEGER NOT NULL, summary TEXT NOT NULL, summarized INTEGER NOT NULL, used_tokens INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE messages (chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, position INTEGER NOT NULL, from_user INTEGER NOT NULL, text TEXT NOT NULL, note TEXT NOT NULL, done INTEGER NOT NULL, image TEXT, audio TEXT, PRIMARY KEY (chat_id, position))")
+                db.execSQL("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                db.execSQL("INSERT INTO chats VALUES ('old', '旧库里的对话', '', 1000, '', 0, 50)")
+                db.execSQL("INSERT INTO messages VALUES ('old', 0, 1, '旧库里的对话', '', 1, NULL, NULL)")
+                db.version = 1
+            }
             store = open()
+            check("旧版数据库升级后内容还在", store.loadAll().single { it.id == "old" }.let { it.messages.single().text == "旧库里的对话" && it.usedTokens == 50 && it.digest.isEmpty() })
+            store.delete(store.loadAll().single { it.id == "old" })
+            store.flush()
             var chats = store.loadAll()
             check("导入两个对话，跳过损坏的，按时间排序", chats.map { it.id } == listOf("b", "a"))
             check("没点开时不读内容", chats.none { it.loaded })
@@ -406,6 +613,28 @@ class DeviceTest : Instrumentation() {
             check("删除时连同图片和旧文件", store.loadAll().map { it.id } == listOf("b") && !image.exists() && !File(legacy, "a.json").exists())
             check("其他旧文件不受影响", File(legacy, "b.json").exists())
             check("删除后搜不到", store.search("新问题").isEmpty())
+
+            // 直接在数据库文件的原始内容里找
+            fun onDisk(text: String) = listOf("", "-wal", "-journal").any { suffix ->
+                val file = File(targetContext.getDatabasePath(name).path + suffix)
+                file.exists() && String(file.readBytes(), Charsets.ISO_8859_1).contains(String(text.toByteArray(), Charsets.ISO_8859_1))
+            }
+            val secret = "只出现一次的内容"
+            store.save(Chat(id = "s", messages = MutableList(30) { Message(true, "$secret $it " + "填充".repeat(200)) }))
+            store.flush()
+            check("写入后文件里有内容", onDisk(secret))
+            store.delete(store.loadAll().single { it.id == "s" })
+            store.flush()
+            check("删除后数据库文件里不留残余", !onDisk(secret) && !onDisk("回答完了"))
+
+            val picture = File(targetContext.cacheDir, "test_attachment2.jpg").apply { writeText("x") }
+            store.save(Chat(id = "c", messages = mutableListOf(Message(true, "带图", image = picture))))
+            store.deleteAll()
+            store.flush()
+            check("清空全部：对话、图片和旧文件都没了", store.loadAll().isEmpty() && !picture.exists() && legacy.list()!!.isEmpty() && store.search("带图").isEmpty() && !onDisk("带图"))
+            store.save(Chat(id = "b", updatedAt = 1, messages = mutableListOf(Message(true, "清空后的新对话"))))
+            store.flush()
+            check("清空后能继续保存", store.loadAll().single().title == "清空后的新对话")
 
             val many = (1..500).map { n ->
                 Chat(id = "m$n", updatedAt = 10_000L + n, messages = MutableList(40) { Message(it % 2 == 0, "第 $n 个对话第 $it 条，" + "春天来了花开了。".repeat(20), done = true) })
@@ -477,7 +706,10 @@ class DeviceTest : Instrumentation() {
         check("可以手动压缩", chat.summarized > before && "小兰" in chat.summary)
         click(R.id.context)
         shot("context_sheet")
-        ui { (field("dialog") as android.app.Dialog).dismiss() }
+        val sheet = field("dialog") as android.app.Dialog
+        val length = session.contextTokens
+        ui { sheet.findViewById<View>(R.id.sheet_close).performClick() }
+        check("右上角可以关闭，不改动选择", !sheet.isShowing && session.contextTokens == length && session.idle)
         SystemClock.sleep(500)
         val stored = ChatStore.shared(targetContext).loadAll().first { it.id == chat.id }
         check("摘要已保存", stored.summary == chat.summary && stored.summarized == chat.summarized && stored.messages.size == chat.messages.size)
@@ -569,6 +801,10 @@ class DeviceTest : Instrumentation() {
 
     /** 真的去点控制中心里的开关，测完恢复原来剪贴板的内容。 */
     private fun clipboard(text: String) {
+        // 应用自己读不到这项设置，只能用 shell
+        if ("${targetContext.packageName}/" !in shell("settings get secure sysui_qs_tiles").decodeToString()) {
+            return report("  跳过：控制中心里没有加方寸开关")
+        }
         val clipboard = targetContext.getSystemService(android.content.ClipboardManager::class.java)
         fun openTile() {
             closePanel()
@@ -684,6 +920,16 @@ class DeviceTest : Instrumentation() {
         check("不发图也能正常聊", ask("你好").isNotBlank())
         ui { session.open(chat) }
         check("从历史恢复后还能问图片", "SALE" in ask("第一张图片里写了什么英文？"))
+        val engine = ChatSession::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(session) as ChatEngine
+        engine.forget(chat.id)
+        val start = SystemClock.elapsedRealtime()
+        type("第一张图片里写的是什么？")
+        waitFor("出字") { session.chat.messages.last().text.isNotBlank() }
+        val first = SystemClock.elapsedRealtime() - start
+        ready()
+        report("  重读后：${session.chat.messages.last().text.trim().take(120)}")
+        // Gemma 4 常常不看之前的回答，而是请用户重新发图。可以接受，但不能编造
+        check("重读时不加载图片（等了 $first 毫秒），靠文字回答或请用户重发", first < 4000 && session.chat.messages.last().text.let { "SALE" in it || "提供" in it || "上传" in it || "不记得" in it })
 
         attach { _, _ -> }
         ui { session.removeDraft() }

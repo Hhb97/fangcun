@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.io.File
 import java.util.UUID
 import kotlin.concurrent.thread
@@ -85,6 +86,21 @@ class ChatSession(private val context: Context) {
         }
     private var recorder: Recorder? = null
 
+    /** 正在提前重读的对话的 id。 */
+    var preparing: String? = null
+        private set
+
+    /** 这次提问要先重读前面的对话，出字之前一直是。 */
+    var rereading = false
+        private set
+    private val prepare = Runnable(::prepareNow)
+
+    /** 正在重读当前对话时不为空，用来显示进度。 */
+    val currentReading: Reading? get() = reading?.takeIf { rereading || preparing == chat.id }
+    private var reading: Reading? = null
+    private var readingEstimate = 0.0
+    private var readingKey = ""
+
     /** 正在生成的回复。 */
     private var active: Message? = null
     private var request: ChatEngine.Request? = null
@@ -110,7 +126,7 @@ class ChatSession(private val context: Context) {
     private val sleep = object : Runnable {
         override fun run() {
             when {
-                phase is Phase.Ready -> {
+                phase is Phase.Ready -> writeDigest {
                     asleep = true
                     engine.release()
                 }
@@ -118,6 +134,46 @@ class ChatSession(private val context: Context) {
                 !idle -> main.postDelayed(this, SLEEP_AFTER_MS)
             }
         }
+    }
+
+    private var digesting: ChatEngine.Request? = null
+
+    /**
+     * 卸载模型之前，趁它还记着，把重读要很久的对话写成摘要。中途回来就取消，不影响对话。
+     * 只为以后省时间，所以重读本来就快的不写。
+     */
+    private fun writeDigest(then: () -> Unit) {
+        val chat = chat
+        val slow = readingMs(turns(chat).map { it.second }, chat.summary) >= SLOW_READING_MS
+        val room = contextTokens - chat.usedTokens >= Compaction.DIGEST_ROOM
+        if (accelerator == Accelerator.NPU || chat.digest.isNotEmpty() || !slow || !room || !engine.isOpen(chat.id)) return then()
+        val count = chat.messages.size
+        lateinit var request: ChatEngine.Request
+        request = engine.digest(chat.id, Compaction.DIGEST) { text ->
+            main.post {
+                if (digesting !== request) return@post
+                digesting = null
+                if (text.isNotEmpty() && chat.messages.size == count && saved.any { it.id == chat.id }) {
+                    chat.digest = text.take(MAX_DIGEST)
+                    save(chat)
+                }
+                then()
+            }
+        }
+        digesting = request
+    }
+
+    /** 隔了很久再打开时，用预先写好的摘要代替前面的内容，只原样保留最后一轮。相当于压缩，界面上会有标记。 */
+    private fun useDigest(chat: Chat) {
+        if (chat.digest.isEmpty() || System.currentTimeMillis() - chat.updatedAt < OLD_AFTER_MS || engine.isOpen(chat.id)) return
+        val last = turns(chat).lastOrNull()?.first ?: return
+        chat.summary = chat.digest
+        chat.summarized = last
+        chat.digest = ""
+        chat.usedTokens = estimate(chat)
+        engine.forget(chat.id)
+        save(chat)
+        if (chat === this.chat) listener?.onContextChanged()
     }
 
     /** 按最近使用排序。 */
@@ -146,6 +202,9 @@ class ChatSession(private val context: Context) {
 
     fun onVisible() {
         main.removeCallbacks(sleep)
+        digesting?.cancel()
+        digesting = null
+        prepareSoon()
         if (!asleep) return
         asleep = false
         ChatEngine.acquire(context)
@@ -169,6 +228,7 @@ class ChatSession(private val context: Context) {
             main.post {
                 if (count != loadCount) return@post
                 phase = result.fold({ Phase.Ready(it) }, { Phase.LoadFailed(it.message ?: it.toString()) })
+                prepareSoon()
             }
         }
     }
@@ -224,6 +284,56 @@ class ChatSession(private val context: Context) {
         if (target.id == chat.id) return
         interrupt()
         chat = target
+        prepareSoon()
+    }
+
+    /** 停留一会儿才开始，免得只是翻看旧对话，或者马上要开新对话时白等。 */
+    private fun prepareSoon() {
+        main.removeCallbacks(prepare)
+        main.postDelayed(prepare, PREPARE_AFTER_MS)
+    }
+
+    private fun startReading(chat: Chat, turns: List<ChatEngine.Turn>) {
+        // 读到一半可能换了模型，所以先记下来
+        readingKey = "reading:$accelerator:${model?.fileName}"
+        readingEstimate = readingMs(turns, chat.summary)
+        val factor = preferences.getString(readingKey, null)?.toDoubleOrNull()
+        reading = Reading(SystemClock.elapsedRealtime(), (readingEstimate * (factor ?: 1.0)).toLong())
+        listener?.onPhaseChanged()
+    }
+
+    private fun readingMs(turns: List<ChatEngine.Turn>, summary: String) =
+        Reading.estimateMs(accelerator, Compaction.estimateTokens(summary) + turns.sumOf(::tokens))
+
+    /** 读完了就用实际用时校准，下次更准。 */
+    private fun endReading(succeeded: Boolean) {
+        val finished = reading ?: return
+        reading = null
+        if (!succeeded) return
+        val factor = preferences.getString(readingKey, null)?.toDoubleOrNull()
+        val actual = SystemClock.elapsedRealtime() - finished.startedAt
+        preferences.edit().putString(readingKey, Reading.calibrate(factor, readingEstimate, actual).toString()).apply()
+    }
+
+    /** 用户准备提问了，马上开始重读。已经读过，或者提问时要先压缩的，不用读。 */
+    fun prepareNow() {
+        main.removeCallbacks(prepare)
+        val chat = chat
+        if (asleep || phase !is Phase.Ready || preparing != null || engine.isOpen(chat.id)) return
+        useDigest(chat)
+        val turns = turns(chat).map { it.second }
+        if (turns.isEmpty() && chat.summary.isEmpty() || isCrowded(chat, ChatEngine.Question(""))) return
+        preparing = chat.id
+        startReading(chat, turns)
+        engine.prepare(chat.id, chat.summary, turns) {
+            main.post {
+                endReading(succeeded = engine.isOpen(chat.id))
+                preparing = null
+                listener?.onPhaseChanged()
+                active?.let { changed(this.chat, it) }
+                if (this.chat !== chat) prepareSoon()
+            }
+        }
     }
 
     fun delete(target: Chat) {
@@ -232,7 +342,16 @@ class ChatSession(private val context: Context) {
             chat = Chat()
         }
         saved.removeAll { it.id == target.id }
+        engine.forget(target.id)
         store.delete(target)
+    }
+
+    fun deleteAll() {
+        interrupt()
+        chat = Chat()
+        saved.forEach { engine.forget(it.id) }
+        saved.clear()
+        store.deleteAll()
     }
 
     fun rename(target: Chat, title: String) {
@@ -323,16 +442,17 @@ class ChatSession(private val context: Context) {
             chat.summarized = 0
         }
         chat.usedTokens = estimate(chat)
-        engine.forget()
+        engine.forget(chat.id)
         listener?.onChatChanged()
         return question
     }
 
     private fun ask(text: String, image: File?, audio: File?) {
         val chat = chat
+        useDigest(chat)
+        chat.digest = ""
         val question = ChatEngine.Question(text, image, audio)
-        val room = contextTokens - Compaction.replyRoom(contextTokens) - tokens(question)
-        val crowded = maxOf(chat.usedTokens, if (chat.usedTokens == 0) estimate(chat) else 0) > room
+        val crowded = isCrowded(chat, question)
         val earlier = turns(chat)
         val reply = Message(fromUser = false)
         active = reply
@@ -342,7 +462,7 @@ class ChatSession(private val context: Context) {
         save(chat)
         phase = Phase.Generating
         // 剩下的位置不够写回答时，先压缩再回答
-        if (crowded && room > 0) compact(chat, earlier) { stopped ->
+        if (crowded) compact(chat, earlier) { stopped ->
             if (stopped) finish(chat, reply, ChatEngine.End.Stopped) else answer(chat, question, reply)
         }
         else answer(chat, question, reply)
@@ -350,10 +470,19 @@ class ChatSession(private val context: Context) {
 
     private fun answer(chat: Chat, question: ChatEngine.Question, reply: Message) {
         // 这时 chat 里已经有刚提的问题和空的回复，turns 会略过没有回复的问题
+        val history = turns(chat).map { it.second }
+        rereading = (history.isNotEmpty() || chat.summary.isNotEmpty()) && !engine.isOpen(chat.id) && preparing != chat.id
+        if (rereading) startReading(chat, history)
+        changed(chat, reply)
         request = engine.send(
-            chat.id, chat.summary, turns(chat).map { it.second }, question,
+            chat.id, chat.summary, history, question,
             onText = { piece ->
                 main.post {
+                    if (rereading) {
+                        rereading = false
+                        endReading(succeeded = true)
+                        listener?.onPhaseChanged()
+                    }
                     reply.text += piece
                     changed(chat, reply)
                 }
@@ -364,6 +493,9 @@ class ChatSession(private val context: Context) {
 
     fun stop() {
         request?.cancel()
+        // 排在重读后面的提问还没开始，不用等它，直接结束
+        val reply = active
+        if (preparing != null && !compacting && reply != null) finish(chat, reply, ChatEngine.End.Stopped)
     }
 
     fun release() {
@@ -371,6 +503,9 @@ class ChatSession(private val context: Context) {
         listener = null
         stop()
         main.removeCallbacks(sleep)
+        main.removeCallbacks(prepare)
+        digesting?.cancel()
+        digesting = null
         if (!asleep) engine.release()
     }
 
@@ -379,11 +514,21 @@ class ChatSession(private val context: Context) {
         if (active == null && phase !is Phase.Compacting) return
         active = null
         stop()
+        if (rereading) {
+            rereading = false
+            endReading(succeeded = false)
+        }
         phase = Phase.Ready()
     }
 
     private fun finish(chat: Chat, reply: Message, end: ChatEngine.End) {
+        // 已经按停止处理过的，引擎稍后还会再报告一次
+        if (reply.done) return
         reply.done = true
+        if (rereading) {
+            rereading = false
+            endReading(succeeded = false)
+        }
         reply.note = when (end) {
             is ChatEngine.End.Done -> end.stats?.let {
                 "${Message.STATS_PREFIX} ${it.firstTokenMs} 毫秒 · 约 ${it.tokensPerSecond.toInt()} token/秒"
@@ -404,7 +549,10 @@ class ChatSession(private val context: Context) {
         if (reply !== active) return
         active = null
         listener?.onContextChanged()
-        if (contextUsage >= Compaction.THRESHOLD && end !is ChatEngine.End.Failed) compact() else phase = Phase.Ready()
+        if (contextUsage >= Compaction.THRESHOLD && end !is ChatEngine.End.Failed) return compact()
+        phase = Phase.Ready()
+        // 没说完的回复会让模型的状态作废，趁用户还没提下一个问题先重读
+        prepareSoon()
     }
 
     /** 没有得到回复的问题不算，否则模型会看到两条连续的提问。已经压缩的不算。前一项是问题的位置。 */
@@ -418,6 +566,12 @@ class ChatSession(private val context: Context) {
     // region 上下文
 
     val contextTokens: Int get() = model?.contextTokens ?: 1
+
+    /** 剩下的位置不够写回答，要先压缩。问题本身就太长时，压缩也没有用。 */
+    private fun isCrowded(chat: Chat, question: ChatEngine.Question): Boolean {
+        val room = contextTokens - Compaction.replyRoom(contextTokens) - tokens(question)
+        return room > 0 && (if (chat.usedTokens == 0) estimate(chat) else chat.usedTokens) > room
+    }
 
     /** 0 到 1。 */
     val contextUsage: Double get() = (chat.usedTokens.toDouble() / contextTokens).coerceIn(0.0, 1.0)
@@ -438,7 +592,9 @@ class ChatSession(private val context: Context) {
     private fun tokens(question: ChatEngine.Question) =
         ChatEngine.estimateTokens(question, model?.audioTokensPerSecond ?: 25.0)
 
-    private fun tokens(turn: ChatEngine.Turn) = tokens(turn.question) + tokens(ChatEngine.Question(turn.answer))
+    /** 重读时不含图片和语音。 */
+    private fun tokens(turn: ChatEngine.Turn) =
+        tokens(ChatEngine.Question(ChatEngine.retold(turn.question))) + tokens(ChatEngine.Question(turn.answer))
 
     private fun estimate(chat: Chat) = Compaction.estimateTokens(chat.summary) + turns(chat).sumOf { tokens(it.second) }
 
@@ -446,7 +602,11 @@ class ChatSession(private val context: Context) {
     fun compact() {
         val chat = chat
         phase = Phase.Compacting
-        compact(chat, turns(chat)) { if (phase is Phase.Compacting && chat === this.chat) phase = Phase.Ready() }
+        compact(chat, turns(chat)) {
+            if (phase !is Phase.Compacting || chat !== this.chat) return@compact
+            phase = Phase.Ready()
+            prepareSoon()
+        }
     }
 
     /**
@@ -473,6 +633,7 @@ class ChatSession(private val context: Context) {
                         chat.summary = summary
                         chat.summarized = end
                         chat.usedTokens = estimate(chat)
+                        engine.forget(chat.id)
                         if (saved.any { it.id == chat.id }) save(chat)
                     }
                     active?.let { changed(chat, it) }
@@ -480,6 +641,7 @@ class ChatSession(private val context: Context) {
                     then(result is ChatEngine.End.Stopped)
                 }
             },
+            once = true,
         )
     }
 
@@ -502,5 +664,11 @@ class ChatSession(private val context: Context) {
     private companion object {
         const val KEY_CHAT = "chat"
         const val SLEEP_AFTER_MS = 60_000L
+        const val PREPARE_AFTER_MS = 1_500L
+
+        /** 超过一天没聊，就只读摘要。 */
+        const val OLD_AFTER_MS = 24 * 60 * 60_000L
+        const val SLOW_READING_MS = 4_000.0
+        const val MAX_DIGEST = 800
     }
 }

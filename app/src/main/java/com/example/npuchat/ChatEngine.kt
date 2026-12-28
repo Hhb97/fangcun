@@ -14,6 +14,7 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message as ModelMessage
 import com.google.ai.edge.litertlm.RepetitionPenaltyConfig
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -74,15 +75,29 @@ class ChatEngine private constructor(context: Context) {
     private var audioTokensPerSecond = 0.0
     private var repetitionPenalty: RepetitionPenaltyConfig? = null
 
-    /** [conversation] 对应的对话；为空表示它的状态不可靠，下次要用文字记录重建。 */
-    @Volatile
-    private var openChat: String? = null
+    /**
+     * 模型还记着的对话，最近用过的排在最后，切回来不用重读。每个要占几十到几百 MB 内存。
+     * 只在持有 [lock] 时修改。状态不可靠的会立刻移除，下次用文字记录重建。
+     */
+    private val open = LinkedHashMap<String, Conversation>()
 
+    /** [open] 的键，供其他线程查看。 */
+    @Volatile
+    private var openChats = emptySet<String>()
+
+    /** 内容已经变了、不能再用的对话。立刻标记，不用等 [lock]，这样紧接着的提问也不会用到旧状态。 */
+    private val outdated: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** 正在生成的对话。 */
     @Volatile
     private var conversation: Conversation? = null
 
     @Volatile
     private var running: Request? = null
+
+    /** 后台写摘要。用户要用模型时让路。 */
+    @Volatile
+    private var background: Request? = null
 
     /** 已经加载好同一个模型时直接返回。 */
     fun load(model: Model, accelerator: Accelerator, onResult: (Result<Long>) -> Unit) {
@@ -92,14 +107,15 @@ class ChatEngine private constructor(context: Context) {
                 closeAll()
                 val start = System.nanoTime()
                 val result = runCatching {
+                    val cpu = Backend.CPU(threadCount = CPU_THREADS)
                     val backend = when (accelerator) {
                         Accelerator.NPU -> Backend.NPU(nativeLibraryDir)
                         Accelerator.GPU -> Backend.GPU()
-                        Accelerator.CPU -> Backend.CPU()
+                        Accelerator.CPU -> cpu
                     }
                     // 实测图像和语音编码在 CPU 上比 NPU 快，也更省内存；GPU 不支持。生成仍用 backend
-                    val vision = if (model.supportsImages) Backend.CPU() else null
-                    val audio = if (model.supportsAudio) Backend.CPU() else null
+                    val vision = if (model.supportsImages) cpu else null
+                    val audio = if (model.supportsAudio) cpu else null
                     val created = Engine(
                         EngineConfig(model.file.path, backend, vision, audio, maxNumTokens = model.exactContextTokens, cacheDir = cacheDir)
                     )
@@ -132,13 +148,17 @@ class ChatEngine private constructor(context: Context) {
         question: Question,
         onText: (String) -> Unit,
         onEnd: (End) -> Unit,
+        /** 划词、压缩这类只问一次的，用完就丢，不挤掉聊天的对话。 */
+        once: Boolean = false,
     ): Request {
         val request = Request()
+        background?.cancel()
         scope.launch {
             lock.withLock {
                 val end = try {
                     if (request.cancelled) return@withLock onEnd(End.Stopped)
                     val chat = conversationFor(chatId, summary, history, question)
+                    conversation = chat
                     running = request
                     if (request.cancelled) End.Stopped else generate(chat, question, onText)
                 } catch (e: CancellationException) {
@@ -148,50 +168,85 @@ class ChatEngine private constructor(context: Context) {
                     End.Failed(e)
                 } finally {
                     running = null
+                    conversation = null
                 }
-                if (end !is End.Done) openChat = null
+                if (end !is End.Done || once) close(chatId)
                 onEnd(end)
             }
         }
         return request
     }
 
-    private fun conversationFor(chatId: String, summary: String, history: List<Turn>, question: Question): Conversation {
+    /** 模型现在记着的是不是这个对话。不是的话，下次提问前要重读。 */
+    fun isOpen(chatId: String) = chatId in openChats && chatId !in outdated
+
+    /**
+     * 提前把对话读进去，提问时就不用等。开始以后无法中途打断，后面的操作都要等它读完。
+     * 读不成也没关系，提问时会再读一次。
+     */
+    fun prepare(chatId: String, summary: String, history: List<Turn>, onEnd: () -> Unit) {
+        scope.launch {
+            lock.withLock {
+                try {
+                    if (engine != null && !isOpen(chatId)) conversationFor(chatId, summary, history, Question(""), readNow = true)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Could not read the conversation ahead", e)
+                } finally {
+                    onEnd()
+                }
+            }
+        }
+    }
+
+    private fun conversationFor(
+        chatId: String, summary: String, history: List<Turn>, question: Question, readNow: Boolean = false,
+    ): Conversation {
         val engine = checkNotNull(engine) { "模型未加载" }
         val needed = estimateTokens(question, audioTokensPerSecond) + replyRoom(contextTokens)
         require(needed < contextTokens) { "这条消息太长，请缩短后再发" }
 
-        conversation?.let { open ->
-            val used = runCatching { open.getTokenCount() }.getOrDefault(contextTokens)
-            if (openChat == chatId && used + needed <= contextTokens) return open
+        if (outdated.remove(chatId)) close(chatId)
+        open.remove(chatId)?.let { chat ->
+            val used = runCatching { chat.getTokenCount() }.getOrDefault(contextTokens)
+            if (used + needed <= contextTokens) {
+                open[chatId] = chat // 移到最后
+                return chat
+            }
+            runCatching { chat.close() }
         }
 
         // 正常情况下已经压缩过，放得下。万一放不下，就只留最近的内容
-        var budget = contextTokens - needed - Compaction.estimateTokens(summary)
+        val hasMedia = history.any { it.question.image != null || it.question.audio != null }
+        var budget = contextTokens - needed - Compaction.estimateTokens(summary) - (if (hasMedia) Compaction.estimateTokens(OMITTED) else 0)
         val recent = history.takeLastWhile { turn ->
-            budget -= estimateTokens(turn.question, audioTokensPerSecond) + estimateTokens(Question(turn.answer))
+            budget -= estimateTokens(Question(retold(turn.question))) + estimateTokens(Question(turn.answer))
             budget >= 0
         }
         Log.i(TAG, "Rebuilding conversation with ${recent.size} of ${history.size} turns")
-        openChat = null
-        conversation?.close()
-        conversation = null
+        // 留着的对话还记得图片和语音，重读就没有了。GPU 上切换和重读一样慢，不多留
+        // 会话很长时，每个要占 1 GB 以上，也只留 1 个
+        val limit = if (loaded?.second != Accelerator.GPU && contextTokens <= 4096) KEEP_CHATS else 1
+        while (open.size >= limit) close(open.keys.first())
         val opening = if (summary.isEmpty()) emptyList() else Compaction.opening(summary).let { (question, answer) ->
             listOf(ModelMessage.user(question), ModelMessage.model(answer))
         }
-        val initial = opening + recent.flatMap { listOf(ModelMessage.user(contents(it.question)), ModelMessage.model(it.answer)) }
-        return engine.createConversation(ConversationConfig(initialMessages = initial)).also {
-            conversation = it
-            openChat = chatId
+        val omitted = if (!hasMedia) emptyList() else listOf(ModelMessage.user(OMITTED), ModelMessage.model("好的。"))
+        val initial = opening + omitted + recent.flatMap { listOf(ModelMessage.user(retold(it.question)), ModelMessage.model(it.answer)) }
+        return engine.createConversation(ConversationConfig(initialMessages = initial, prefillPrefaceOnInit = readNow)).also {
+            open[chatId] = it
+            openChats = open.keys.toSet()
         }
     }
 
-    /** 换成了不能看图或听语音的模型时，至少让它知道这里有过图片或语音。 */
     private fun contents(question: Question): Contents {
         val parts = mutableListOf<Content>()
+        // 换成了不能看图或听语音的模型时，至少让它知道这里有图片或语音
         question.image?.let { parts += if (supportsImages) Content.ImageFile(it.path) else Content.Text("（一张图片）") }
         question.audio?.let { parts += if (supportsAudio) Content.AudioFile(it.path) else Content.Text("（一段语音）") }
-        parts += Content.Text(question.text.ifEmpty { "请直接回应这段语音。" })
+        parts += Content.Text(question.text.ifEmpty {
+            // 说得含糊时，模型有时会只把语音转写一遍
+            if (question.image != null) "请看图回答语音里的问题，不要复述问题。" else "请直接回答这段语音，不要复述。"
+        })
         return Contents.of(parts)
     }
 
@@ -236,8 +291,47 @@ class ChatEngine private constructor(context: Context) {
     }
 
     /** 对话内容被改过，下次按新的文字记录重建。 */
-    fun forget() {
-        openChat = null
+    fun forget(chatId: String) {
+        outdated += chatId
+        scope.launch { lock.withLock { if (outdated.remove(chatId)) close(chatId) } }
+    }
+
+    /**
+     * 趁模型还记着这个对话，请它写一份摘要。在副本上进行，CPU 上测过不影响原来的对话；
+     * 别的硬件没有测过，所以写完就丢掉原来的状态。
+     * 做不成时 [onEnd] 得到空字符串。
+     */
+    fun digest(chatId: String, instruction: String, onEnd: (String) -> Unit): Request {
+        val request = Request()
+        background = request
+        scope.launch {
+            lock.withLock {
+                val text = StringBuilder()
+                var end: End? = null
+                try {
+                    val chat = open[chatId]?.takeIf { chatId !in outdated }
+                    if (chat != null && !request.cancelled) chat.clone().use { copy ->
+                        conversation = copy
+                        running = request
+                        if (!request.cancelled) end = generate(copy, Question(instruction)) { text.append(it) }
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Could not write the digest", e)
+                } finally {
+                    running = null
+                    conversation = null
+                    if (background === request) background = null
+                    if (loaded?.second != Accelerator.CPU) close(chatId)
+                }
+                onEnd(if (end is End.Done && !request.cancelled) text.trim().toString() else "")
+            }
+        }
+        return request
+    }
+
+    private fun close(chatId: String) {
+        runCatching { open.remove(chatId)?.close() }
+        openChats = open.keys.toSet()
     }
 
     /** 立刻卸载模型，用于模型被删除时。 */
@@ -255,9 +349,7 @@ class ChatEngine private constructor(context: Context) {
     }
 
     private fun closeAll() {
-        openChat = null
-        runCatching { conversation?.close() }
-        conversation = null
+        open.keys.toList().forEach(::close)
         runCatching { engine?.close() }
         engine = null
         loaded = null
@@ -269,6 +361,10 @@ class ChatEngine private constructor(context: Context) {
         private const val TAG = "NpuChat"
         /** 不能太长：应用退到后台约 10 秒后会被系统冻结，那时定时器不再运行，内存就一直占着。 */
         private const val KEEP_LOADED_MS = 5_000L
+        private const val KEEP_CHATS = 3
+
+        /** 天机 9500 是 1+3+4 个核心。实测 6 个线程比默认的 4 个快 16% 到 18%，再多提升很小，还会挤占界面。 */
+        private val CPU_THREADS = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(4, 6)
         private val main by lazy { Handler(Looper.getMainLooper()) }
         private var instance: ChatEngine? = null
 
@@ -293,6 +389,17 @@ class ChatEngine private constructor(context: Context) {
 
         /** 少于这么多位置就不回答。聊天时会按 [Compaction.replyRoom] 提前压缩，留得更多。 */
         private fun replyRoom(contextTokens: Int) = minOf(contextTokens / 4, 1024)
+
+        /** 重读时的提问。图片和语音重新编码很慢，所以不再加载，只做个标记，靠当时的文字回答接着聊。 */
+        fun retold(question: Question): String =
+            (if (question.image != null) "[图片] " else "") + (if (question.audio != null) "[语音] " else "") + question.text
+
+        /**
+         * 有标记时放在最前面的说明。实测过几种写法：不说明时，Gemma 3n 会编造没见过的图片内容；
+         * 说明以后它会承认不记得，Gemma 4 则会请用户重新发图。
+         */
+        private const val OMITTED = "接下来是我们之前的聊天记录，[图片] 和 [语音] 表示我当时发过图片或语音，你都看过、听过并回答了。" +
+            "之后我再问到它们，请根据你说过的内容回答，没说过的就告诉我不记得了。"
 
         /** 每条消息另加格式标记。 */
         fun estimateTokens(question: Question, audioTokensPerSecond: Double = 25.0) =

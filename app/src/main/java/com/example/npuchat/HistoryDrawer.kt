@@ -17,7 +17,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
-/** 左侧的历史对话：可以搜索，按日期分组，长按改名或删除。 */
+/** 左侧的历史对话：可以搜索，按日期分组，点垃圾桶删除，长按改名或删除。 */
 class HistoryDrawer(private val activity: Activity, private val session: ChatSession) {
     private val drawer = activity.findViewById<DrawerLayout>(R.id.drawer)
     private val list = activity.findViewById<LinearLayout>(R.id.history_list)
@@ -69,6 +69,11 @@ class HistoryDrawer(private val activity: Activity, private val session: ChatSes
             addLabel(label)
             group.forEach(::addChat)
         }
+        if (query.isEmpty()) {
+            val clear = activity.layoutInflater.inflate(R.layout.history_clear, list, false)
+            clear.setOnClickListener { confirmClear(chats.size) }
+            list.addView(clear)
+        }
     }
 
     private fun addLabel(text: String) {
@@ -78,8 +83,12 @@ class HistoryDrawer(private val activity: Activity, private val session: ChatSes
     }
 
     private fun addChat(chat: Chat) {
-        val row = activity.layoutInflater.inflate(R.layout.history_row, list, false) as TextView
-        row.text = chat.title
+        val row = activity.layoutInflater.inflate(R.layout.history_row, list, false)
+        row.findViewById<TextView>(R.id.history_title).text = chat.title
+        row.findViewById<View>(R.id.history_delete).apply {
+            contentDescription = "${activity.getString(R.string.delete)}“${chat.title}”"
+            setOnClickListener { confirmDelete(chat) }
+        }
         row.isSelected = chat.id == session.chat.id
         row.setOnClickListener {
             session.open(chat)
@@ -123,10 +132,22 @@ class HistoryDrawer(private val activity: Activity, private val session: ChatSes
     private fun confirmDelete(chat: Chat) {
         AlertDialog.Builder(activity)
             .setTitle("删除这个对话？")
-            .setMessage("“${chat.title}”会被永久删除，无法恢复。")
+            .setMessage("“${chat.title}”连同里面的图片和语音，都会被永久删除，无法恢复。")
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.delete) { _, _ ->
                 session.delete(chat)
+                refresh()
+            }
+            .show()
+    }
+
+    private fun confirmClear(count: Int) {
+        AlertDialog.Builder(activity)
+            .setTitle("清空全部历史？")
+            .setMessage("全部 $count 个对话，连同里面的图片和语音，都会被永久删除，无法恢复。模型不受影响。")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.clear) { _, _ ->
+                session.deleteAll()
                 refresh()
             }
             .show()

@@ -145,16 +145,18 @@ class TextActivity : Activity() {
                 runOnUiThread {
                     if (count != runCount) return@runOnUiThread
                     result += piece
-                    if (result.isNotBlank()) reply.show(result, done = false)
+                    val text = task.clean(result, source, done = false)
+                    if (text.isNotEmpty()) reply.show(text, done = false)
                 }
             },
             onEnd = { end -> runOnUiThread { if (count == runCount) complete(end) } },
+            once = true,
         )
     }
 
     private fun complete(end: ChatEngine.End) {
         running = false
-        result = result.trim()
+        result = task.clean(result, source.orEmpty(), done = true)
         val problem = when (end) {
             is ChatEngine.End.Done -> if (result.isEmpty()) "没有得到结果。" else ""
             ChatEngine.End.Stopped -> "已停止。"

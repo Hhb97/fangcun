@@ -17,6 +17,9 @@ object LegacyChats {
 
     fun delete(directory: File, id: String) = AtomicFile(File(directory, "$id.json")).delete()
 
+    /** 读不出来的也删。 */
+    fun deleteAll(directory: File) = directory.listFiles().orEmpty().forEach { it.delete() }
+
     private fun parse(json: JSONObject): Chat {
         val messages = json.getJSONArray("messages")
         return Chat(

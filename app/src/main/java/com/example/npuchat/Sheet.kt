@@ -17,6 +17,7 @@ class Sheet(private val activity: Activity, title: String) : Dialog(activity, R.
         setContentView(R.layout.sheet)
         list = findViewById(R.id.sheet_list)
         findViewById<TextView>(R.id.sheet_title).text = title
+        findViewById<View>(R.id.sheet_close).setOnClickListener { dismiss() }
         window?.apply {
             setGravity(Gravity.BOTTOM)
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
