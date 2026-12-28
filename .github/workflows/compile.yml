@@ -1,0 +1,58 @@
+name: 编译 Gemma 4 E2B（MT6993）
+
+on:
+  push:
+    branches: [npu/gemma4-mt6993]
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 腾出硬盘，加交换空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          sudo docker image prune --all --force > /dev/null || true
+          sudo fallocate -l 16G /swap-compile && sudo chmod 600 /swap-compile
+          sudo mkswap /swap-compile > /dev/null && sudo swapon /swap-compile
+          free -h
+          df -h /
+
+      - name: 安装编译工具
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libc++1 libc++abi1 time > /dev/null
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "litert-torch==0.12.0" "ai-edge-litert[model-utils]==2.5.0" "ai-edge-litert-sdk-mediatek==2.5.0"
+          pip list 2> /dev/null | grep -iE "litert|torch|quantizer"
+
+      - name: 下载源文件
+        run: python compile.py download
+
+      - name: 编译
+        run: /usr/bin/time -v python compile.py compile
+
+      - name: 编译后的内存和硬盘
+        if: always()
+        run: |
+          free -h
+          df -h /
+          ls -la work || true
+          sudo dmesg | grep -iE "out of memory|oom-kill" || echo "没有因为内存不够被结束"
+
+      - name: 检查结果
+        run: python compile.py verify
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gemma-4-E2B-it_MediaTek_MT6993
+          path: work/gemma-4-E2B-it_MediaTek_MT6993.litertlm
+          compression-level: 0
+          retention-days: 3
