@@ -1,9 +1,13 @@
 """编译 Gemma 4 E2B 的文字部分，让它在天机 9500 的 NPU 上运行。只能在 Linux x86-64 上用。"""
+import collections
 import hashlib
 import logging
 import pathlib
+import re
 import subprocess
 import sys
+import tempfile
+import traceback
 
 SOURCE_URL = (
     "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/"
@@ -63,17 +67,40 @@ def link_sdk():
     print(f"NeuroPilot SDK：{root.name}")
 
 
-def compile_model():
-    from litert_torch.generative.export_hf.experimental.litert_lm_npu_compiler import litert_lm_npu_compiler
+def annotate(title, text):
+    """写成 GitHub 的错误注释，不登录也能看到。"""
+    text = text.strip()[-6000:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+    print(f"::error title={title}::{text}", flush=True)
 
-    litert_lm_npu_compiler.compile_litertlm(
-        input_litertlm=SOURCE, output_litertlm=OUTPUT, backend="mediatek", soc_model=SOC, compile_configs=CONFIGS,
-    )
+
+def explain(error):
+    """编译插件把详细的报错写在临时文件里。同样的行可能有几千条，只留一条并记下次数。"""
+    annotate("异常", "".join(traceback.format_exception(error)))
+    for file in pathlib.Path(tempfile.gettempdir()).glob("*.error"):
+        lines = file.read_text(errors="replace").splitlines()
+        counts = collections.Counter(re.sub(r"\d+", "N", line) for line in lines)
+        errors = {}
+        for line in lines:
+            if re.search(r"error|fail|unsupported|not support|└|├|abort|signal|usage", line, re.I):
+                errors.setdefault(re.sub(r"\d+", "N", line), line)
+        annotate("报错汇总", "\n".join(f"{counts[key]}x {line[:300]}" for key, line in list(errors.items())[:40]))
+        annotate("最后的日志", "\n".join(line[:300] for line in lines[-45:]))
+
+
+def compile_model():
+    try:
+        from litert_torch.generative.export_hf.experimental.litert_lm_npu_compiler import litert_lm_npu_compiler
+
+        litert_lm_npu_compiler.compile_litertlm(
+            input_litertlm=SOURCE, output_litertlm=OUTPUT, backend="mediatek", soc_model=SOC, compile_configs=CONFIGS,
+        )
+    except Exception as error:
+        explain(error)
+        raise
 
 
 def verify():
     """数一数每个部分有多少交给 NPU 的分区。文字部分一个都没有，就是没编译成。"""
-    import tempfile
     import tomllib
 
     from ai_edge_litert.tools import flatbuffer_utils
