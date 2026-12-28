@@ -36,6 +36,9 @@ jobs:
       - name: 下载源文件
         run: python compile.py download
 
+      - name: 2 位权重换成 4 位
+        run: /usr/bin/time -v python compile.py widen
+
       - name: 编译
         run: /usr/bin/time -v python compile.py compile
 
