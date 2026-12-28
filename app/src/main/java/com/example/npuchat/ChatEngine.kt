@@ -363,7 +363,7 @@ class ChatEngine private constructor(context: Context) {
         private const val KEEP_LOADED_MS = 5_000L
         private const val KEEP_CHATS = 3
 
-        /** 天机 9500 是 1+3+4 个核心。实测 6 个线程比默认的 4 个快 16% 到 18%，再多提升很小，还会挤占界面。 */
+        /** 天玑 9500 是 1+3+4 个核心。实测 6 个线程比默认的 4 个快 16% 到 18%，再多提升很小，还会挤占界面。 */
         private val CPU_THREADS = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(4, 6)
         private val main by lazy { Handler(Looper.getMainLooper()) }
         private var instance: ChatEngine? = null

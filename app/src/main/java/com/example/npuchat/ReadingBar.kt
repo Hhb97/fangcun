@@ -19,7 +19,7 @@ class Reading(val startedAt: Long, val expectedMs: Long) {
     companion object {
         private const val SLOW_FROM = 0.85f
 
-        /** 没有校准过的估计，按天机 9500 实测得出。 */
+        /** 没有校准过的估计，按天玑 9500 实测得出。 */
         fun estimateMs(accelerator: Accelerator, tokens: Int): Double {
             val perToken = when (accelerator) {
                 Accelerator.NPU -> 1.5
