@@ -10,19 +10,23 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 
-enum class Accelerator { NPU, GPU, CPU }
+enum class Accelerator { NPU, GPU, CPU, CLOUD }
 
-/** 已导入的模型。能在哪种硬件上运行由文件名决定，这是 LiteRT 社区模型的命名惯例。 */
-data class Model(val file: File, private val chosenContextTokens: Int? = null) {
+/**
+ * 已导入的模型。能在哪种硬件上运行由文件名决定，这是 LiteRT 社区模型的命名惯例。
+ * [cloud] 不为空时是云端模型，[file] 只用来当标识，并不存在。
+ */
+data class Model(val file: File, private val chosenContextTokens: Int? = null, val cloud: CloudModel? = null) {
     val fileName: String get() = file.name
     val name: String
-        get() = known?.name ?: fileName.removeSuffix(ModelStore.EXTENSION).substringBefore('_').substringBefore(".mediatek")
+        get() = cloud?.name ?: known?.name ?: fileName.removeSuffix(ModelStore.EXTENSION).substringBefore('_').substringBefore(".mediatek")
 
     private val known: ModelStore.Known? get() = ModelStore.known.find { it.fileName == fileName }
 
     /** 带芯片型号的是 NPU 专用模型，其余是通用模型。第一个是默认选择。 */
     val accelerators: List<Accelerator>
         get() = when {
+            cloud != null -> listOf(Accelerator.CLOUD)
             ModelStore.chipOf(fileName) != null -> listOf(Accelerator.NPU)
             known?.preferCpu == true -> listOf(Accelerator.CPU, Accelerator.GPU)
             else -> listOf(Accelerator.GPU, Accelerator.CPU)
@@ -30,10 +34,10 @@ data class Model(val file: File, private val chosenContextTokens: Int? = null) {
 
     /** 确切知道的上下文长度，加载时按它分配。 */
     val exactContextTokens: Int?
-        get() = chosenContextTokens?.takeIf { it in contextChoices } ?: known?.contextTokens ?: Regex("ekv(\\d+)").find(fileName)?.groupValues?.get(1)?.toInt()
+        get() = chosenContextTokens?.takeIf { it in contextChoices } ?: cloud?.let { contextChoices.first() } ?: known?.contextTokens ?: Regex("ekv(\\d+)").find(fileName)?.groupValues?.get(1)?.toInt()
 
     /** 用户可以选的上下文长度。编译时就固定的模型没有选择。 */
-    val contextChoices: List<Int> get() = known?.contextChoices.orEmpty()
+    val contextChoices: List<Int> get() = if (cloud != null) CloudModel.CONTEXT_CHOICES else known?.contextChoices.orEmpty()
 
     /** 不知道确切长度时按较小的值估计，只会早一点精简历史。 */
     val contextTokens: Int get() = exactContextTokens ?: 1280
@@ -42,8 +46,8 @@ data class Model(val file: File, private val chosenContextTokens: Int? = null) {
     val repetitionPenalty: Float? get() = known.let { if (it == null) 1.1f else it.repetitionPenalty }
     val audioTokensPerSecond: Double get() = known?.audioTokensPerSecond ?: 25.0
 
-    val supportsImages: Boolean get() = sections.contains("vision_encoder", ignoreCase = true)
-    val supportsAudio: Boolean get() = sections.contains("audio_encoder", ignoreCase = true)
+    val supportsImages: Boolean get() = cloud != null || sections.contains("vision_encoder", ignoreCase = true)
+    val supportsAudio: Boolean get() = cloud == null && sections.contains("audio_encoder", ignoreCase = true)
 
     /** 文件开头列出了包含的各个部分，有对应的编码器才能看图、听语音。 */
     private val sections: String by lazy {
@@ -64,6 +68,8 @@ object ModelStore {
     private const val KEY_MODEL = "model"
     private const val KEY_ACCELERATOR = "accelerator"
     private const val KEY_CONTEXT = "context:"
+    private const val KEY_CLOUD = "cloud"
+    private const val ASSISTANT = "gemma-4-E2B-it.litertlm"
 
     /** 已知校验值的模型，导入时核对完整性。 */
     class Known(
@@ -119,13 +125,21 @@ object ModelStore {
     fun list(context: Context): List<Model> =
         context.filesDir.listFiles { file -> file.name.endsWith(EXTENSION) }.orEmpty()
             .sortedBy { it.name.lowercase() }
-            .map { Model(it, preferences(context).getString(KEY_CONTEXT + it.name, null)?.toIntOrNull()) }
+            .map { Model(it, chosenContext(context, it.name)) }
+
+    fun listCloud(context: Context): List<Model> = Cloud.models.map { Model(File(it.id), chosenContext(context, it.id), it) }
+
+    private fun chosenContext(context: Context, name: String) = preferences(context).getString(KEY_CONTEXT + name, null)?.toIntOrNull()
 
     /** 之后要重新读取 [list] 才会生效。 */
     fun chooseContext(context: Context, model: Model, tokens: Int) =
         preferences(context).edit().putString(KEY_CONTEXT + model.fileName, tokens.toString()).apply()
 
-    /** 上次选择的模型和硬件；没选过时优先用 NPU 模型。一个模型都没有时为空。 */
+    /** 聊天页上次选了云端模型时不为空。划词和悬浮球不看这个，一直用本地模型，免得把别的应用里的文字发出去。 */
+    fun selectedCloud(context: Context): Model? = if (!Cloud.hasKey(context)) null
+        else listCloud(context).find { it.fileName == preferences(context).getString(KEY_CLOUD, null) }
+
+    /** 上次选择的本地模型和硬件；没选过时优先用 NPU 模型。一个模型都没有时为空。 */
     fun selected(context: Context): Pair<Model, Accelerator>? {
         val preferences = preferences(context)
         val models = list(context)
@@ -137,8 +151,14 @@ object ModelStore {
         return model to (last ?: model.accelerators.first())
     }
 
-    fun select(context: Context, model: Model, accelerator: Accelerator) = preferences(context).edit()
-        .putString(KEY_MODEL, model.fileName).putString(KEY_ACCELERATOR, accelerator.name).apply()
+    /** 助手用的模型：只有 Gemma 4 测过工具调用。总用默认的上下文长度，与聊天页选的无关。没有导入时为空。 */
+    fun assistant(context: Context): Model? = list(context).find { it.fileName == ASSISTANT }?.let { Model(it.file) }
+
+    /** 选云端模型时，仍记着上次的本地模型。 */
+    fun select(context: Context, model: Model, accelerator: Accelerator) = preferences(context).edit().apply {
+        if (model.cloud != null) putString(KEY_CLOUD, model.fileName)
+        else remove(KEY_CLOUD).putString(KEY_MODEL, model.fileName).putString(KEY_ACCELERATOR, accelerator.name)
+    }.apply()
 
     private fun preferences(context: Context) = context.getSharedPreferences("session", Context.MODE_PRIVATE)
 

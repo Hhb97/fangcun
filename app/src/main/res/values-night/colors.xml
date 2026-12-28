@@ -8,6 +8,7 @@
     <color name="accent">#FFFFFF</color>
     <color name="on_accent">#0D0D0D</color>
     <color name="user_bubble">#2B2B2B</color>
+    <color name="ready">#81C995</color>
     <color name="busy">#E5B45A</color>
     <color name="context_medium">#F5923E</color>
     <color name="context_high">#F2554A</color>

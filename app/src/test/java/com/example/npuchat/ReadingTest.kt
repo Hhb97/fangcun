@@ -24,7 +24,7 @@ class ReadingTest {
 
     @Test
     fun longerConversationsTakeLonger() {
-        for (accelerator in Accelerator.entries) assertTrue(Reading.estimateMs(accelerator, 2000) > Reading.estimateMs(accelerator, 500))
+        for (accelerator in Accelerator.entries - Accelerator.CLOUD) assertTrue(Reading.estimateMs(accelerator, 2000) > Reading.estimateMs(accelerator, 500))
         assertTrue(Reading.estimateMs(Accelerator.CPU, 1000) > Reading.estimateMs(Accelerator.GPU, 1000))
     }
 }

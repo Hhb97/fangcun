@@ -53,12 +53,18 @@ class ChatSession(private val context: Context) {
     var accelerator = Accelerator.NPU
         private set
 
+    /** 正在用云端模型。 */
+    val inCloud get() = accelerator == Accelerator.CLOUD
+
     private val main = Handler(Looper.getMainLooper())
     private val engine = ChatEngine.acquire(context)
     private val store = ChatStore.shared(context)
     private val images = ImageStore(context)
     private val preferences = context.getSharedPreferences("session", Context.MODE_PRIVATE)
     private val saved = store.loadAll().toMutableList()
+
+    /** 可以发给云端的对话的 id。 */
+    private val shared = context.getSharedPreferences("shared_chats", Context.MODE_PRIVATE)
 
     /** 准备随下一条消息发送的图片。 */
     var draft: File? = null
@@ -103,7 +109,7 @@ class ChatSession(private val context: Context) {
 
     /** 正在生成的回复。 */
     private var active: Message? = null
-    private var request: ChatEngine.Request? = null
+    private var request: Generation? = null
 
     /** 正在写摘要，可能是在回复之前，也可能在回复之后。 */
     var compacting = false
@@ -120,6 +126,9 @@ class ChatSession(private val context: Context) {
             preferences.edit().putString(KEY_CHAT, value.id).apply()
             listener?.onChatChanged()
         }
+
+    /** 不在屏幕上时不提前重读：引擎里可能正装着助手的模型。 */
+    private var hidden = false
 
     /** 离开一段时间后已经交还引擎，回来时要重新加载。 */
     private var asleep = false
@@ -146,7 +155,7 @@ class ChatSession(private val context: Context) {
         val chat = chat
         val slow = readingMs(turns(chat).map { it.second }, chat.summary) >= SLOW_READING_MS
         val room = contextTokens - chat.usedTokens >= Compaction.DIGEST_ROOM
-        if (accelerator == Accelerator.NPU || chat.digest.isNotEmpty() || !slow || !room || !engine.isOpen(chat.id)) return then()
+        if (inCloud || accelerator == Accelerator.NPU || chat.digest.isNotEmpty() || !slow || !room || !engine.isOpen(chat.id)) return then()
         val count = chat.messages.size
         lateinit var request: ChatEngine.Request
         request = engine.digest(chat.id, Compaction.DIGEST) { text ->
@@ -165,7 +174,7 @@ class ChatSession(private val context: Context) {
 
     /** 隔了很久再打开时，用预先写好的摘要代替前面的内容，只原样保留最后一轮。相当于压缩，界面上会有标记。 */
     private fun useDigest(chat: Chat) {
-        if (chat.digest.isEmpty() || System.currentTimeMillis() - chat.updatedAt < OLD_AFTER_MS || engine.isOpen(chat.id)) return
+        if (inCloud || chat.digest.isEmpty() || System.currentTimeMillis() - chat.updatedAt < OLD_AFTER_MS || engine.isOpen(chat.id)) return
         val last = turns(chat).lastOrNull()?.first ?: return
         chat.summary = chat.digest
         chat.summarized = last
@@ -192,19 +201,28 @@ class ChatSession(private val context: Context) {
         // 上次导入到一半被关闭时留下的文件
         context.filesDir.listFiles { file -> file.name.endsWith(".part") }?.forEach { it.delete() }
         refreshModels()
-        ModelStore.selected(context)?.let { (model, accelerator) -> select(model, accelerator) }
+        val cloud = ModelStore.selectedCloud(context)
+        if (cloud != null) select(cloud, Accelerator.CLOUD)
+        else ModelStore.selected(context)?.let { (model, accelerator) -> select(model, accelerator) }
     }
 
     /** 悬浮球会让应用一直留在后台，系统无法自动回收内存，所以离开聊天页一会儿就卸载模型。 */
     fun onHidden() {
+        hidden = true
         main.postDelayed(sleep, SLEEP_AFTER_MS)
     }
 
     fun onVisible() {
+        hidden = false
         main.removeCallbacks(sleep)
         digesting?.cancel()
         digesting = null
         prepareSoon()
+        // 用云端时，刚才划词加载的本地模型不用留着
+        if (!asleep && inCloud) engine.unload()
+        val model = model
+        // 助手用的是另一个模型，回来要换回去
+        if (!asleep && !inCloud && phase is Phase.Ready && model != null && !engine.holds(model, accelerator)) return load()
         if (!asleep) return
         asleep = false
         ChatEngine.acquire(context)
@@ -223,6 +241,12 @@ class ChatSession(private val context: Context) {
     fun load() {
         val model = model ?: return
         val count = ++loadCount
+        if (inCloud) {
+            // 不用加载，顺便把本地模型占的内存还回去
+            engine.unload()
+            phase = Phase.Ready()
+            return
+        }
         phase = Phase.Loading
         engine.load(model, accelerator) { result ->
             main.post {
@@ -256,11 +280,16 @@ class ChatSession(private val context: Context) {
         // GPU 和 CPU 运行时会生成与模型差不多大的缓存，文件名以模型文件名开头
         context.cacheDir.listFiles { file -> file.name.startsWith(target.fileName) }?.forEach { it.delete() }
         refreshModels()
-        if (target != model) return
+        if (target == model) selectLocal()
+    }
+
+    /** 当前的模型不能用了，换成一个本地模型。不会自动换成云端的。 */
+    private fun selectLocal() {
         model = null
-        val next = models.firstOrNull()
+        accelerator = Accelerator.NPU
+        val next = ModelStore.selected(context)
         if (next != null) {
-            select(next, next.accelerators.first())
+            select(next.first, next.second)
         } else {
             loadCount++
             engine.unload()
@@ -269,8 +298,19 @@ class ChatSession(private val context: Context) {
     }
 
     private fun refreshModels() {
-        models = ModelStore.list(context)
+        models = ModelStore.list(context) + ModelStore.listCloud(context)
     }
+
+    /** 删掉 API Key 以后，云端模型就不能用了。 */
+    fun removeCloudKey() {
+        Cloud.saveKey(context, "")
+        if (inCloud) selectLocal()
+    }
+
+    /** 当前对话里有没同意发给云端的内容，要先问用户。 */
+    val needsConsent get() = inCloud && chat.messages.isNotEmpty() && !shared.contains(chat.id)
+
+    fun allowCloud() = shared.edit().putBoolean(chat.id, true).apply()
 
     // endregion
 
@@ -319,7 +359,7 @@ class ChatSession(private val context: Context) {
     fun prepareNow() {
         main.removeCallbacks(prepare)
         val chat = chat
-        if (asleep || phase !is Phase.Ready || preparing != null || engine.isOpen(chat.id)) return
+        if (inCloud || hidden || asleep || phase !is Phase.Ready || preparing != null || engine.isOpen(chat.id)) return
         useDigest(chat)
         val turns = turns(chat).map { it.second }
         if (turns.isEmpty() && chat.summary.isEmpty() || isCrowded(chat, ChatEngine.Question(""))) return
@@ -343,6 +383,7 @@ class ChatSession(private val context: Context) {
         }
         saved.removeAll { it.id == target.id }
         engine.forget(target.id)
+        shared.edit().remove(target.id).apply()
         store.delete(target)
     }
 
@@ -351,6 +392,7 @@ class ChatSession(private val context: Context) {
         chat = Chat()
         saved.forEach { engine.forget(it.id) }
         saved.clear()
+        shared.edit().clear().apply()
         store.deleteAll()
     }
 
@@ -406,7 +448,7 @@ class ChatSession(private val context: Context) {
     }
 
     fun sendAudio(text: String, pcm: ByteArray) {
-        if (phase !is Phase.Ready) return
+        if (phase !is Phase.Ready || needsConsent) return
         val file = File(context.filesDir, "audio/${UUID.randomUUID()}.wav")
         file.parentFile!!.mkdirs()
         Recorder.writeWav(file, pcm)
@@ -414,7 +456,7 @@ class ChatSession(private val context: Context) {
     }
 
     fun send(text: String, audio: File? = null) {
-        if (phase !is Phase.Ready) return
+        if (phase !is Phase.Ready || needsConsent) return
         val image = draft?.let(images::keep)
         draft = null
         if (!editing) return ask(text, image, audio)
@@ -426,7 +468,7 @@ class ChatSession(private val context: Context) {
 
     /** 重新回答最后一个问题。NPU 每次都选概率最高的词，说完的回复重来结果一样，所以只用于没说完的。 */
     fun retry() {
-        if (phase !is Phase.Ready || chat.messages.lastOrNull()?.interrupted != true) return
+        if (phase !is Phase.Ready || needsConsent || chat.messages.lastOrNull()?.interrupted != true) return
         val question = removeLastTurn() ?: return
         ask(question.text, question.image, question.audio)
     }
@@ -449,6 +491,8 @@ class ChatSession(private val context: Context) {
 
     private fun ask(text: String, image: File?, audio: File?) {
         val chat = chat
+        // 能走到这里，说明已经同意，或者是新对话。用本地模型聊过以后又有了新内容，下次要重新问
+        if (inCloud) allowCloud() else shared.edit().remove(chat.id).apply()
         useDigest(chat)
         chat.digest = ""
         val question = ChatEngine.Question(text, image, audio)
@@ -458,7 +502,11 @@ class ChatSession(private val context: Context) {
         active = reply
         add(chat, Message(fromUser = true, text = text, image = image, audio = audio))
         add(chat, reply)
-        if (saved.none { it.id == chat.id }) saved += chat
+        if (saved.none { it.id == chat.id }) {
+            saved += chat
+            // 刚打开应用时的空白对话没有记过，不记的话，重开后回不到这里
+            preferences.edit().putString(KEY_CHAT, chat.id).apply()
+        }
         save(chat)
         phase = Phase.Generating
         // 剩下的位置不够写回答时，先压缩再回答
@@ -471,10 +519,10 @@ class ChatSession(private val context: Context) {
     private fun answer(chat: Chat, question: ChatEngine.Question, reply: Message) {
         // 这时 chat 里已经有刚提的问题和空的回复，turns 会略过没有回复的问题
         val history = turns(chat).map { it.second }
-        rereading = (history.isNotEmpty() || chat.summary.isNotEmpty()) && !engine.isOpen(chat.id) && preparing != chat.id
+        rereading = !inCloud && (history.isNotEmpty() || chat.summary.isNotEmpty()) && !engine.isOpen(chat.id) && preparing != chat.id
         if (rereading) startReading(chat, history)
         changed(chat, reply)
-        request = engine.send(
+        request = generate(
             chat.id, chat.summary, history, question,
             onText = { piece ->
                 main.post {
@@ -489,6 +537,15 @@ class ChatSession(private val context: Context) {
             },
             onEnd = { end -> main.post { finish(chat, reply, end) } },
         )
+    }
+
+    private fun generate(
+        chatId: String, summary: String, history: List<ChatEngine.Turn>, question: ChatEngine.Question,
+        onText: (String) -> Unit, onEnd: (ChatEngine.End) -> Unit, once: Boolean = false,
+    ): Generation {
+        val model = model
+        return if (model?.cloud != null) Cloud.send(context, model, summary, history, question, onText, onEnd)
+        else engine.send(chatId, summary, history, question, onText, onEnd, once)
     }
 
     fun stop() {
@@ -535,11 +592,12 @@ class ChatSession(private val context: Context) {
             }.orEmpty()
             ChatEngine.End.Stopped -> "已停止"
             ChatEngine.End.Repeating -> "模型开始重复，已自动停止"
-            ChatEngine.End.ContextFull -> "回复达到长度上限，发“继续”可以接着说"
+            ChatEngine.End.ContextFull, is ChatEngine.End.Truncated -> "回复达到长度上限，发“继续”可以接着说"
             is ChatEngine.End.Failed -> "生成失败：${end.error.message}"
         }
         chat.usedTokens = when (end) {
             is ChatEngine.End.Done -> end.usedTokens
+            is ChatEngine.End.Truncated -> end.usedTokens
             ChatEngine.End.ContextFull -> contextTokens
             else -> estimate(chat)
         }
@@ -582,7 +640,7 @@ class ChatSession(private val context: Context) {
         ModelStore.chooseContext(context, current, tokens)
         refreshModels()
         // 实测读 1.5 万字，CPU 要 143 秒，GPU 只要 22 秒；短的时候 CPU 更省内存，加载也快
-        val hardware = if (tokens > current.contextChoices.first()) Accelerator.GPU else current.accelerators.first()
+        val hardware = if (!inCloud && tokens > current.contextChoices.first()) Accelerator.GPU else current.accelerators.first()
         models.find { it.fileName == current.fileName }?.let { select(it, hardware) }
         listener?.onContextChanged()
     }
@@ -600,6 +658,7 @@ class ChatSession(private val context: Context) {
 
     /** 压缩当前的对话。 */
     fun compact() {
+        if (needsConsent) return
         val chat = chat
         phase = Phase.Compacting
         compact(chat, turns(chat)) {
@@ -621,7 +680,7 @@ class ChatSession(private val context: Context) {
         val text = StringBuilder()
         compacting = true
         active?.let { changed(chat, it) }
-        request = engine.send(
+        request = generate(
             "compact", "", emptyList(), ChatEngine.Question(Compaction.prompt(chat.summary, old.map { it.second }, contextTokens * 6 / 10)),
             onText = { piece -> main.post { text.append(piece) } },
             onEnd = { result ->

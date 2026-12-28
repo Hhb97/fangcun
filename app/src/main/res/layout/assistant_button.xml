@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/PrimaryButton"
+    android:layout_marginTop="8dp"
+    android:layout_marginEnd="8dp"
+    android:background="@drawable/button_outline"
+    android:ellipsize="end"
+    android:maxLines="1"
+    android:paddingHorizontal="18dp"
+    android:textColor="@color/text"
+    android:textSize="15sp" />

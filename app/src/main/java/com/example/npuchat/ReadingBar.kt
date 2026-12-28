@@ -25,6 +25,7 @@ class Reading(val startedAt: Long, val expectedMs: Long) {
                 Accelerator.NPU -> 1.5
                 Accelerator.GPU -> 1.0
                 Accelerator.CPU -> 3.0
+                Accelerator.CLOUD -> return 0.0
             }
             return 200 + tokens * perToken
         }

@@ -12,7 +12,10 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message as ModelMessage
+import com.google.ai.edge.litertlm.OpenApiTool
 import com.google.ai.edge.litertlm.RepetitionPenaltyConfig
+import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.tool
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
@@ -43,6 +46,9 @@ class ChatEngine private constructor(context: Context) {
         /** [usedTokens] 是这轮结束后上下文已用的长度。 */
         data class Done(val stats: Stats?, val usedTokens: Int) : End
         data object ContextFull : End
+
+        /** 达到单次回复的长度上限，上下文还没有满。只有云端模型会这样。 */
+        data class Truncated(val usedTokens: Int) : End
         data object Stopped : End
 
         /** 模型陷入循环，已主动停止。 */
@@ -51,11 +57,11 @@ class ChatEngine private constructor(context: Context) {
     }
 
     /** 一次生成。取消只影响它自己，不会打断别处正在进行的生成。 */
-    inner class Request internal constructor() {
+    inner class Request internal constructor() : Generation {
         @Volatile
         internal var cancelled = false
 
-        fun cancel() {
+        override fun cancel() {
             cancelled = true
             if (running === this) runCatching { conversation?.cancelProcess() }
         }
@@ -68,6 +74,7 @@ class ChatEngine private constructor(context: Context) {
     private var engine: Engine? = null
 
     /** [engine] 里加载的模型和硬件。 */
+    @Volatile
     private var loaded: Pair<Model, Accelerator>? = null
     private var contextTokens = 0
     private var supportsImages = false
@@ -99,10 +106,17 @@ class ChatEngine private constructor(context: Context) {
     @Volatile
     private var background: Request? = null
 
-    /** 已经加载好同一个模型时直接返回。 */
-    fun load(model: Model, accelerator: Accelerator, onResult: (Result<Long>) -> Unit) {
+    /** 聊天和助手可能用不同的模型，回到自己的界面时要看一下是不是已经被换掉了。 */
+    fun holds(model: Model, accelerator: Accelerator) = loaded == model to accelerator
+
+    /**
+     * 已经加载好同一个模型时直接返回。
+     * 排队等到能加载时，如果 [wanted] 返回 false，说明用户已经离开，就不再加载，也不回调。
+     */
+    fun load(model: Model, accelerator: Accelerator, wanted: () -> Boolean = { true }, onResult: (Result<Long>) -> Unit) {
         scope.launch {
             lock.withLock {
+                if (!wanted()) return@withLock
                 if (loaded == model to accelerator) return@withLock onResult(Result.success(0))
                 closeAll()
                 val start = System.nanoTime()
@@ -112,6 +126,7 @@ class ChatEngine private constructor(context: Context) {
                         Accelerator.NPU -> Backend.NPU(nativeLibraryDir)
                         Accelerator.GPU -> Backend.GPU()
                         Accelerator.CPU -> cpu
+                        Accelerator.CLOUD -> error("云端模型不在手机上加载")
                     }
                     // 实测图像和语音编码在 CPU 上比 NPU 快，也更省内存；GPU 不支持。生成仍用 backend
                     val vision = if (model.supportsImages) cpu else null
@@ -329,6 +344,93 @@ class ChatEngine private constructor(context: Context) {
         return request
     }
 
+    /** 模型要么调用工具，要么直接回答。 */
+    data class Reply(val calls: List<AssistantTools.Call>, val text: String)
+
+    /** 已经读完工具说明的对话和它的说明。每句指令都从它的副本开始，不用重读。 */
+    private var toolBase: Pair<String, Conversation>? = null
+
+    /** 只交给程序决定要不要执行，不会自动运行。 */
+    private class Described(private val description: String) : OpenApiTool {
+        override fun getToolDescriptionJsonString() = description
+        override fun execute(paramsJsonString: String): String = error("工具不能自动执行")
+    }
+
+    private fun toolBase(system: String): Conversation {
+        toolBase?.let { (key, base) -> if (key == system) return base else runCatching { base.close() } }
+        toolBase = null
+        val config = ConversationConfig(
+            systemInstruction = Contents.of(system),
+            tools = AssistantTools.descriptions.map { tool(Described(it)) },
+            // 总是选概率最高的，同一句话每次结果一样
+            samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 1.0),
+            automaticToolCalling = false,
+            prefillPrefaceOnInit = true,
+        )
+        return checkNotNull(engine) { "模型未加载" }.createConversation(config).also { toolBase = system to it }
+    }
+
+    /** 提前读工具说明，下达指令时就不用等。 */
+    fun prepareTools(system: String) {
+        scope.launch {
+            lock.withLock { runCatching { if (engine != null) toolBase(system) }.onFailure { Log.w(TAG, "Could not read the tools ahead", it) } }
+        }
+    }
+
+    /**
+     * 让模型决定用哪些工具。每句指令互相独立。取消时 [onEnd] 得到空。
+     * 可能不止一件事时，每得到一批调用就交给 [onCalls]，再问还有没有；[onEnd] 得到全部。
+     */
+    fun act(
+        system: String, instruction: String, onText: (String) -> Unit, onCalls: (List<AssistantTools.Call>) -> Unit, onEnd: (Result<Reply>?) -> Unit,
+    ): Request {
+        val request = Request()
+        background?.cancel()
+        scope.launch {
+            lock.withLock {
+                val result = try {
+                    if (request.cancelled) null else toolBase(system).clone().use { chat ->
+                        conversation = chat
+                        running = request
+                        val calls = mutableListOf<AssistantTools.Call>()
+                        val text = StringBuilder()
+                        var next = ModelMessage.user(instruction)
+                        for (step in 1..MAX_STEPS) {
+                            if (request.cancelled) break
+                            val found = mutableListOf<AssistantTools.Call>()
+                            chat.sendMessageStream(next).collect { message ->
+                                message.toolCalls.mapTo(found) { AssistantTools.Call(it.name, it.arguments) }
+                                val piece = if (message.finishReason == null) message.contents.toString() else ""
+                                // 调用过工具以后的话不要，以实际执行的为准
+                                if (piece.isEmpty() || calls.isNotEmpty()) return@collect
+                                text.append(piece)
+                                onText(piece)
+                                if (isLooping(text)) chat.cancelProcess()
+                            }
+                            val fresh = found.distinct() - calls.toSet()
+                            if (fresh.isEmpty()) break
+                            calls += fresh
+                            if (!request.cancelled) onCalls(fresh)
+                            if (!AssistantTools.mayHaveMore(instruction)) break
+                            next = ModelMessage.tool(Contents.of(found.map { Content.ToolResponse(it.name, "已完成，结果已经显示给用户") }))
+                        }
+                        Result.success(Reply(calls, text.toString()))
+                    }
+                } catch (e: CancellationException) {
+                    null
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Could not choose tools", e)
+                    Result.failure(e)
+                } finally {
+                    running = null
+                    conversation = null
+                }
+                onEnd(result.takeUnless { request.cancelled })
+            }
+        }
+        return request
+    }
+
     private fun close(chatId: String) {
         runCatching { open.remove(chatId)?.close() }
         openChats = open.keys.toSet()
@@ -350,6 +452,8 @@ class ChatEngine private constructor(context: Context) {
 
     private fun closeAll() {
         open.keys.toList().forEach(::close)
+        runCatching { toolBase?.second?.close() }
+        toolBase = null
         runCatching { engine?.close() }
         engine = null
         loaded = null
@@ -362,6 +466,9 @@ class ChatEngine private constructor(context: Context) {
         /** 不能太长：应用退到后台约 10 秒后会被系统冻结，那时定时器不再运行，内存就一直占着。 */
         private const val KEEP_LOADED_MS = 5_000L
         private const val KEEP_CHATS = 3
+
+        /** 助手一句话最多分几步。 */
+        private const val MAX_STEPS = 4
 
         /** 天机 9500 是 1+3+4 个核心。实测 6 个线程比默认的 4 个快 16% 到 18%，再多提升很小，还会挤占界面。 */
         private val CPU_THREADS = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(4, 6)
@@ -398,7 +505,7 @@ class ChatEngine private constructor(context: Context) {
          * 有标记时放在最前面的说明。实测过几种写法：不说明时，Gemma 3n 会编造没见过的图片内容；
          * 说明以后它会承认不记得，Gemma 4 则会请用户重新发图。
          */
-        private const val OMITTED = "接下来是我们之前的聊天记录，[图片] 和 [语音] 表示我当时发过图片或语音，你都看过、听过并回答了。" +
+        const val OMITTED = "接下来是我们之前的聊天记录，[图片] 和 [语音] 表示我当时发过图片或语音，你都看过、听过并回答了。" +
             "之后我再问到它们，请根据你说过的内容回答，没说过的就告诉我不记得了。"
 
         /** 每条消息另加格式标记。 */
@@ -408,6 +515,6 @@ class ChatEngine private constructor(context: Context) {
                 (question.audio?.let { ceil(Recorder.durationMs(it) / 1000.0 * audioTokensPerSecond).toInt() + 8 } ?: 0)
 
         /** 每张图 Gemma 3n 固定 256 个 token，Gemma 4 最多 280 个，另加首尾标记。 */
-        private const val IMAGE_TOKENS = 288
+        const val IMAGE_TOKENS = 288
     }
 }

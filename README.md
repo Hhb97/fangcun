@@ -88,10 +88,10 @@
 需要 JDK 17 和 Android SDK 34。
 
 ```sh
-./gradlew :app:assembleDebug
+./gradlew :app:assembleOfflineDebug
 ```
 
-安装包在 `app/build/outputs/apk/debug/`。自己编译的版本签名不同，不能覆盖安装 Releases 里的版本，要先卸载。
+安装包在 `app/build/outputs/apk/offline/debug/`。自己编译的版本签名不同，不能覆盖安装 Releases 里的版本，要先卸载。
 
 如果 Windows 上出现 `Unable to establish loopback connection`，是因为 `TEMP` 用了 `ABCDEF~1` 这样的短路径。先指定一个正常的目录：
 

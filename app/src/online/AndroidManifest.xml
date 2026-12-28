@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 只有联网版才有，用来访问阿里云百炼 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+</manifest>

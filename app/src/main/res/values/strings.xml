@@ -53,6 +53,28 @@
     <string name="clear_history">清空全部历史</string>
     <string name="clear">清空</string>
     <string name="retry">重新加载</string>
+    <string name="in_cloud">云端 · 消息会发给阿里云</string>
+    <string name="cloud_settings">云端设置</string>
+    <string name="cloud_key">API Key</string>
+    <string name="cloud_key_hint">在百炼控制台的“API Key”页面创建</string>
+    <string name="cloud_key_saved">已保存，不改就留空</string>
+    <string name="cloud_key_delete">删除 Key</string>
+    <string name="cloud_address">接口地址</string>
+    <string name="cloud_notice">用云端模型时，你的提问、图片和这个对话前面的文字都会发给阿里云。不要发公司资料和敏感内容。\n\nAPI Key 加密后只存在这台手机上。</string>
+    <string name="assistant">助手</string>
+    <string name="assistant_detail">一句话设闹钟、记日程、开手电筒</string>
+    <string name="assistant_status">Gemma 4 · 只在手机上处理</string>
+    <string name="assistant_loading">正在准备</string>
+    <string name="assistant_hint">要做什么</string>
+    <string name="assistant_empty">说一句话，我来操作手机</string>
+    <string name="assistant_note">闹钟、倒计时和日程，你点了才会执行。每句话单独处理，不记得上一句。</string>
+    <string-array name="assistant_examples">
+        <item>明早7点叫我起床</item>
+        <item>倒计时25分钟</item>
+        <item>明天有什么安排</item>
+        <item>打开手电筒</item>
+        <item>还剩多少电</item>
+    </string-array>
     <string-array name="suggestions">
         <item>用三句话介绍一下你自己</item>
         <item>把“今天天气很好”翻译成英文</item>

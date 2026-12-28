@@ -24,6 +24,19 @@ android {
         }
     }
 
+    // 离线版没有联网权限，也不含联网的代码；联网版可以使用云端模型。两者可以互相覆盖安装
+    flavorDimensions += "network"
+    productFlavors {
+        create("offline") {
+            dimension = "network"
+            isDefault = true
+        }
+        create("online") {
+            dimension = "network"
+            versionNameSuffix = "-online"
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -46,4 +59,5 @@ dependencies {
     implementation("androidx.core:core:1.13.1") // FileProvider，拍照时把文件交给相机
     implementation("androidx.drawerlayout:drawerlayout:1.2.0") // 左侧的历史对话
     testImplementation("junit:junit:4.13.2")
+    "testOnlineImplementation"("org.json:json:20240303") // Android 自带，在电脑上测试时要另外提供
 }

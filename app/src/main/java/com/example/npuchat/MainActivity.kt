@@ -103,6 +103,10 @@ class MainActivity : Activity(), ChatSession.Listener {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
         })
         findViewById<View>(R.id.ball).setOnClickListener { toggleBall() }
+        findViewById<View>(R.id.assistant).setOnClickListener {
+            history.close()
+            startActivity(Intent(this, AssistantActivity::class.java))
+        }
         findViewById<View>(R.id.context).setOnClickListener { showContext() }
         input.setOnFocusChangeListener { _, focused -> if (focused) session.prepareNow() }
         addSuggestions()
@@ -113,6 +117,18 @@ class MainActivity : Activity(), ChatSession.Listener {
         onContextChanged()
         onDraftChanged()
         onRecordingChanged()
+        if (savedInstanceState == null) openRequested(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openRequested(intent)
+    }
+
+    /** 从助手里点了找到的对话。 */
+    private fun openRequested(intent: Intent) {
+        val id = intent.getStringExtra(EXTRA_CHAT) ?: return
+        session.chats.find { it.id == id }?.let(session::open)
     }
 
     @Deprecated("Deprecated in Java")
@@ -174,7 +190,12 @@ class MainActivity : Activity(), ChatSession.Listener {
             is Phase.LoadFailed -> "$target 加载失败" to R.color.error
             Phase.Compacting -> "正在压缩前面的对话" to R.color.busy
             is Phase.Ready, Phase.Generating ->
-                (if (session.currentReading != null) getString(R.string.rereading) else "") to R.color.busy
+                when {
+                    session.currentReading != null -> getString(R.string.rereading) to R.color.busy
+                    // 一直显示，免得忘了内容会发出去
+                    session.inCloud -> getString(R.string.in_cloud) to if (phase is Phase.Generating) R.color.busy else R.color.ready
+                    else -> "" to R.color.muted
+                }
         }
         onContextChanged()
         findViewById<TextView>(R.id.title).text = session.model?.name ?: getString(R.string.app_name)
@@ -227,15 +248,17 @@ class MainActivity : Activity(), ChatSession.Listener {
     private fun showContext() {
         val used = session.chat.usedTokens.coerceAtMost(session.contextTokens)
         val sheet = Sheet(this, getString(R.string.context_title))
+        val why = if (session.inCloud) "每次提问都会重发前面的对话，都算进额度。" else "模型一次只能记住这么多内容。"
         sheet.empty(
             "已用 $used / ${session.contextTokens} token（${(session.contextUsage * 100).toInt()}%）\n\n" +
-                "模型一次只能记住这么多内容。到 ${(Compaction.THRESHOLD * 100).toInt()}%，或剩下的位置不够写回答时，会自动把前面的对话压缩成摘要，聊天记录不会删除。"
+                "${why}到 ${(Compaction.THRESHOLD * 100).toInt()}%，或剩下的位置不够写回答时，会自动把前面的对话压缩成摘要，聊天记录不会删除。"
         )
         val choices = session.model?.contextChoices.orEmpty()
         choices.forEach { tokens ->
             sheet.row(
                 title = "${tokens / 1024}K" + if (tokens == choices.first()) "（推荐）" else "",
-                detail = when (tokens) {
+                detail = if (session.inCloud) "每次提问最多带上约 ${if (tokens < 20000) "1.6 万" else if (tokens < 40000) "3 万" else "13 万"}字，越长越费额度"
+                else when (tokens) {
                     4096 -> "约 4 千字，用 CPU，最省内存"
                     8192 -> "约 8 千字，用 GPU，读满约 7 秒"
                     16384 -> "约 1.6 万字，用 GPU，读满约 20 秒"
@@ -246,7 +269,7 @@ class MainActivity : Activity(), ChatSession.Listener {
                 onClick = { session.chooseContext(tokens) },
             )
         }
-        sheet.action(getString(R.string.compact_now), session.canCompact) { session.compact() }
+        sheet.action(getString(R.string.compact_now), session.canCompact) { withConsent { session.compact() } }
         showDialog(sheet)
     }
 
@@ -294,7 +317,7 @@ class MainActivity : Activity(), ChatSession.Listener {
         } else {
             row.findViewById<View>(R.id.copy).setOnClickListener { copy(message.text) }
             row.findViewById<View>(R.id.speak).setOnClickListener { speak(message) }
-            row.findViewById<View>(R.id.retry).setOnClickListener { session.retry() }
+            row.findViewById<View>(R.id.retry).setOnClickListener { withConsent(again = true) { session.retry() } }
             row.findViewById<View>(R.id.more).setOnClickListener { showReplyMenu(it, message) }
             if (!message.done) {
                 latestReply = row
@@ -477,10 +500,30 @@ class MainActivity : Activity(), ChatSession.Listener {
     private fun submit(text: String) {
         val message = text.trim()
         if (message.isEmpty() || session.phase !is Phase.Ready) return
-        send.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-        // 点示例问题时保留已输入的内容
-        if (message == input.text.toString().trim()) input.text.clear()
-        session.send(message)
+        withConsent(again = session.editing) {
+            send.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            // 点示例问题时保留已输入的内容
+            if (message == input.text.toString().trim()) input.text.clear()
+            session.send(message)
+        }
+    }
+
+    /** 把用本地模型聊过的内容发给云端之前，先问一次。[again] 表示重发上一个问题，里面的图片也会发出去。 */
+    private fun withConsent(again: Boolean = false, action: () -> Unit) {
+        if (!session.needsConsent) return action()
+        val withImage = again && session.chat.messages.lastOrNull { it.fromUser }?.image != null
+        val sent = if (withImage) "这个对话前面的文字，和上一个问题里的图片，会一起发过去" else "这个对话前面的文字会一起发过去，以前的图片和语音不会"
+        showDialog(
+            AlertDialog.Builder(this)
+                .setTitle("把前面的对话发给云端？")
+                .setMessage("${session.model?.name} 在阿里云上运行。接着聊时，$sent。\n\n不想发的话，可以换回本地模型，或者开一个新对话。")
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.send) { _, _ ->
+                    session.allowCloud()
+                    action()
+                }
+                .create()
+        )
     }
 
     private fun hideKeyboard() {
@@ -494,7 +537,7 @@ class MainActivity : Activity(), ChatSession.Listener {
         val sheet = Sheet(this, "选择模型")
         val canSwitch = session.idle
         if (!canSwitch) sheet.empty("模型正在使用，稍后再切换。")
-        else session.models.forEach { model ->
+        else session.models.filter { it.cloud == null }.forEach { model ->
             val size = Formatter.formatShortFileSize(this, model.file.length())
             model.accelerators.forEachIndexed { index, accelerator ->
                 sheet.row(
@@ -514,8 +557,65 @@ class MainActivity : Activity(), ChatSession.Listener {
                 )
             }
         }
+        if (canSwitch) addCloudModels(sheet)
         sheet.action("导入其他模型", canSwitch) { pickModel() }
         showDialog(sheet)
+    }
+
+    private fun addCloudModels(sheet: Sheet) {
+        val models = session.models.filter { it.cloud != null }
+        if (models.isEmpty()) return
+        val hasKey = Cloud.hasKey(this)
+        models.forEach { model ->
+            val used = Cloud.usedTokens(this, model.fileName)
+            sheet.row(
+                title = "${model.name} · 云端",
+                detail = when {
+                    !hasKey -> "需要填写 API Key"
+                    used == 0L -> "消息会发给阿里云 · 还没用过"
+                    used < 10_000 -> "消息会发给阿里云 · 本机已用 $used token"
+                    else -> "消息会发给阿里云 · 本机已用 %.1f 万 token".format(used / 10_000.0)
+                },
+                selected = model == session.model,
+                onDelete = null,
+                onClick = {
+                    if (!hasKey) showCloudSettings { session.select(model, Accelerator.CLOUD) }
+                    else if (model != session.model) session.select(model, Accelerator.CLOUD)
+                },
+            )
+        }
+        sheet.option(R.drawable.ic_edit, getString(R.string.cloud_settings)) { showCloudSettings {} }
+    }
+
+    private fun showCloudSettings(onSaved: () -> Unit) {
+        val hasKey = Cloud.hasKey(this)
+        val view = layoutInflater.inflate(R.layout.cloud_settings, null)
+        val key = view.findViewById<EditText>(R.id.cloud_key)
+        val address = view.findViewById<EditText>(R.id.cloud_address)
+        if (hasKey) key.setHint(R.string.cloud_key_saved)
+        address.setText(Cloud.address(this))
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.cloud_settings)
+            .setView(view)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.save, null)
+            .apply { if (hasKey) setNeutralButton(R.string.cloud_key_delete) { _, _ -> session.removeCloudKey() } }
+            .create()
+        showDialog(dialog)
+        // 填错时不关闭，所以显示以后再设置
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val typed = key.text.toString().trim()
+            when {
+                typed.isEmpty() && !hasKey -> key.error = "请填写 API Key"
+                typed.any { it.isWhitespace() || it.code !in 33..126 } -> key.error = "里面有不该有的字符，请重新复制"
+                !Cloud.saveAddress(this, address.text.toString()) -> address.error = "这不是百炼的接口地址"
+                else -> {
+                    if (typed.isNotEmpty()) Cloud.saveKey(this, typed)
+                    dialog.dismiss()
+                    onSaved()
+                }
+            }
+        }
     }
 
     /** 叠在列表上方，所以不走 [showDialog]，否则会关掉列表。 */
@@ -707,10 +807,11 @@ class MainActivity : Activity(), ChatSession.Listener {
         visibility = if (visible) View.VISIBLE else View.GONE
     }
 
-    private companion object {
-        const val PICK_MODEL = 1
-        const val PICK_IMAGE = 2
-        const val TAKE_PHOTO = 3
-        const val RECORD = 4
+    companion object {
+        const val EXTRA_CHAT = "chat"
+        private const val PICK_MODEL = 1
+        private const val PICK_IMAGE = 2
+        private const val TAKE_PHOTO = 3
+        private const val RECORD = 4
     }
 }

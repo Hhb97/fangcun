@@ -32,6 +32,8 @@ import java.io.File
  * `-e model gemma-4` 只用文件名包含它的模型测图片、语音、划词和比较，
  * `-e mode context` 只测上下文用量和自动压缩，`-e mode storage` 只测存储和旧数据导入，
  * `-e mode preload` 只测提前重读旧对话，
+ * `-e mode cloud` 只测云端模型，要用联网版，并先在电脑上运行 mock_cloud.py 和 `adb reverse tcp:18080 tcp:18080`，不连真正的百炼，
+ * `-e mode assistant` 只测助手，会拦住真正的闹钟，日历只写进临时建的测试日历，
  * `-e mode ball` 只测悬浮球（要先允许悬浮窗权限），`-e mode loops` 比较各个 NPU 模型是否容易复读。
  */
 class DeviceTest : Instrumentation() {
@@ -39,6 +41,9 @@ class DeviceTest : Instrumentation() {
     private lateinit var activity: Activity
     @Volatile
     private var panel: TextActivity? = null
+
+    @Volatile
+    private var assistant: AssistantActivity? = null
     private val created = mutableSetOf<String>()
     private var failures = 0
     private var mode = ""
@@ -56,6 +61,7 @@ class DeviceTest : Instrumentation() {
         super.callActivityOnResume(resumed)
         if (resumed is MainActivity) activity = resumed
         if (resumed is TextActivity) panel = resumed
+        if (resumed is AssistantActivity) assistant = resumed
     }
 
     override fun onStart() {
@@ -84,6 +90,9 @@ class DeviceTest : Instrumentation() {
                 "storage" -> storage()
                 "preload" -> preload()
                 "ball" -> ball()
+                "cloud" -> cloud()
+                "agent" -> agent()
+                "assistant" -> assistant()
                 else -> run()
             }
         } catch (e: Throwable) {
@@ -183,6 +192,16 @@ class DeviceTest : Instrumentation() {
 
     private fun interactions() {
         ready()
+        // 与刚打开应用时一样：空白对话还没有被记住
+        val preferences = targetContext.getSharedPreferences("session", Context.MODE_PRIVATE)
+        ui {
+            session.newChat()
+            ChatSession::class.java.getDeclaredField("chat").apply { isAccessible = true }.set(session, Chat())
+            preferences.edit().putString("chat", "不存在").commit()
+        }
+        ask("你好")
+        check("打开应用后直接聊的对话，重开还能回来", preferences.getString("chat", null) == session.chat.id &&
+            ChatStore.shared(targetContext).loadAll().any { it.id == session.chat.id })
         ui { session.newChat() }
         shot("empty")
         check("就绪时不显示状态", !activity.findViewById<View>(R.id.status_row).isShown)
@@ -886,6 +905,333 @@ class DeviceTest : Instrumentation() {
 
     /** 相对于可见区域顶部的位置。 */
     private fun top(row: View) = row.top - activity.findViewById<View>(R.id.scroll).scrollY
+
+    private class Shown(val title: String, val detail: String, val warning: String, val buttons: List<String>, val view: View)
+
+    /** 助手的完整流程，用真正的模型。 */
+    private fun assistant() {
+        ready()
+        val opened = java.util.Collections.synchronizedList(mutableListOf<Intent>())
+        val blocked = setOf(android.provider.AlarmClock.ACTION_SET_ALARM, android.provider.AlarmClock.ACTION_SET_TIMER, android.provider.AlarmClock.ACTION_SHOW_ALARMS, Intent.ACTION_INSERT, Intent.ACTION_VIEW)
+        val monitor = object : ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): ActivityResult? {
+                val other = intent.component?.packageName.let { it != null && it != targetContext.packageName }
+                if (intent.action !in blocked && !other) return null
+                opened += intent
+                return ActivityResult(Activity.RESULT_OK, null)
+            }
+        }
+        addMonitor(monitor)
+        ui { session.newChat() }
+        ask("我叫小刚，请记住我的名字。")
+        val before = session.model!!
+        click(R.id.assistant)
+        waitFor("助手打开") { assistant != null }
+        val screen = assistant!!
+        fun status() = screen.findViewById<TextView>(R.id.assistant_status).text.toString()
+        var start = SystemClock.elapsedRealtime()
+        waitFor("助手准备好") { "Gemma 4" in status() }
+        report("  换成 Gemma 4 用了 ${SystemClock.elapsedRealtime() - start} 毫秒")
+        shot("assistant_empty")
+        val list = screen.findViewById<android.widget.LinearLayout>(R.id.assistant_list)
+
+        fun read(view: View): Shown {
+            fun text(id: Int) = view.findViewById<TextView>(id).let { if (it.visibility == View.VISIBLE) it.text.toString() else "" }
+            val row = view.findViewById<android.widget.LinearLayout>(R.id.card_buttons)
+            return Shown(text(R.id.card_title), text(R.id.card_detail), text(R.id.card_warning), (0 until row.childCount).map { (row.getChildAt(it) as TextView).text.toString() }, view)
+        }
+        fun say(text: String): List<Shown> {
+            val count = list.childCount
+            ui {
+                screen.findViewById<EditText>(R.id.assistant_input).setText(text)
+                screen.findViewById<View>(R.id.assistant_send).performClick()
+            }
+            val begin = SystemClock.elapsedRealtime()
+            waitFor("助手回答") { !screen.busy }
+            val ms = SystemClock.elapsedRealtime() - begin
+            var cards = emptyList<Shown>()
+            ui { cards = (count + 1 until list.childCount).map(list::getChildAt).filter { it.findViewById<View?>(R.id.card_title) != null }.map(::read) }
+            report("  $text（$ms 毫秒）→ " + cards.joinToString("；") { "${it.title} | ${if ("日程" in it.title) "（不记录）" else it.detail.replace("\n", "⏎").take(60)} | ${it.warning} | ${it.buttons}" }.ifEmpty { "直接回答" })
+            return cards
+        }
+        fun press(card: Shown, label: String): Shown {
+            ui {
+                val row = card.view.findViewById<android.widget.LinearLayout>(R.id.card_buttons)
+                (0 until row.childCount).map(row::getChildAt).first { label in (it as TextView).text }.performClick()
+            }
+            var result: Shown? = null
+            ui { result = read(card.view) }
+            return result!!
+        }
+
+        val alarm = say("明早7点叫我起床").single()
+        check("闹钟先让用户确认，没有自动设", "07:00" in alarm.title && "明天" in alarm.title && "设闹钟" in alarm.buttons && opened.isEmpty() && alarm.warning.isEmpty())
+        shot("assistant_alarm")
+        press(alarm, "设闹钟")
+        val intent = opened.lastOrNull()
+        check("点了才交给系统时钟", intent?.action == android.provider.AlarmClock.ACTION_SET_ALARM && intent.getIntExtra(android.provider.AlarmClock.EXTRA_HOUR, -1) == 7 && intent.getIntExtra(android.provider.AlarmClock.EXTRA_MINUTES, -1) == 0)
+        SystemClock.sleep(2000)
+        ui { check("没有确认设好时不说已设好：${read(alarm.view).detail}", "已设好" !in read(alarm.view).detail) }
+
+        val unclear = say("帮我定个六点一刻的闹钟").single()
+        val switched = press(unclear, "改成")
+        check("没说早晚时可以换：${unclear.title} → ${switched.title}", setOf(unclear.title.takeLast(5), switched.title.takeLast(5)) == setOf("06:15", "18:15"))
+        val sent = opened.size
+        check("可以取消", "什么都没做" in press(switched, "取消").detail && opened.size == sent)
+
+        val timer = say("一个半小时后提醒我关火").single()
+        check("一个半小时没有记错", "1 小时 30 分钟" in timer.title && timer.warning.isEmpty())
+        press(timer, "开始")
+        check("倒计时长度正确", opened.last().getIntExtra(android.provider.AlarmClock.EXTRA_LENGTH, 0) == 5400)
+        check("重复的闹钟说明做不了", say("每天早上7点叫我").single().let { "重复" in it.detail && it.buttons.isEmpty() })
+        check("后天的闹钟说明做不了", say("后天早上8点叫我起床").single().let { "加到日历" in it.detail || "日程" in it.title })
+
+        check("打开手电筒", say("太黑了，照个亮").single().let { it.title == "手电筒" && "已打开" in it.detail })
+        SystemClock.sleep(1000)
+        check("关闭手电筒", say("把手电关了").single().let { it.title == "手电筒" && "已关闭" in it.detail })
+        check("查手机状态", say("还剩多少电").single().let { "%" in it.detail && "存储" in it.detail })
+        val launched = opened.size
+        val settings = say("打开设置").single()
+        check("直接打开应用", "已打开" in settings.detail && opened.size == launched + 1)
+        val quiet = opened.size
+        say("打开不存在的应用甲乙丙")
+        check("没装的应用不会乱开别的", opened.size == quiet)
+        val found = say("找一下以前提到小刚的对话").single()
+        check("能找到历史对话", found.buttons.isNotEmpty())
+
+        check("闲聊直接回答", say("讲个笑话").isEmpty())
+        check("一句话两件事", say("打开手电筒，再倒计时5分钟").let { cards -> cards.size == 2 && cards.any { it.title == "手电筒" } && cards.any { "5 分钟" in it.title } })
+        val steps = say("把手电筒关了，然后打开设置")
+        check("分两步的指令也做完", steps.map { it.title } == listOf("手电筒", "打开应用 · 设置") && "已关闭" in steps[0].detail && "已打开" in steps[1].detail)
+        shot("assistant_cards")
+
+        calendar(::say, ::press, opened)
+
+        ui { screen.findViewById<EditText>(R.id.assistant_input).setText("写一篇一千字的作文") }
+        ui { screen.findViewById<View>(R.id.assistant_send).performClick() }
+        SystemClock.sleep(3000)
+        ui { screen.findViewById<View>(R.id.assistant_send).performClick() }
+        check("可以停止", !screen.busy)
+
+        everyCommand()
+
+        ui { screen.findViewById<View>(R.id.assistant_close).performClick() }
+        start = SystemClock.elapsedRealtime()
+        waitFor("回到聊天") { screen.isDestroyed && session.phase is Phase.Ready && engine().holds(before, session.accelerator) }
+        check("回到聊天后换回原来的模型（${SystemClock.elapsedRealtime() - start} 毫秒）", session.model == before)
+        check("聊天仍记得内容", "小刚" in ask("我叫什么名字？"))
+        removeMonitor(monitor)
+    }
+
+    private fun engine() = ChatSession::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(session) as ChatEngine
+
+    /** 没有权限时的提示，以及在临时日历里添加、查看和撤销。 */
+    private fun calendar(say: (String) -> List<Shown>, press: (Shown, String) -> Shown, opened: List<Intent>) {
+        val phone = PhoneTools(targetContext)
+        if (!phone.canUseCalendar()) {
+            val asked = say("明天有什么安排").single()
+            check("看日程先请用户允许", "去允许" in asked.buttons && "允许" in asked.detail)
+            press(asked, "去允许")
+            report("  请在手机上点“允许”，等 60 秒")
+            val end = SystemClock.elapsedRealtime() + 60_000
+            while (!phone.canUseCalendar() && SystemClock.elapsedRealtime() < end) SystemClock.sleep(300)
+            if (!phone.canUseCalendar()) return check("用户没有允许日历，日历读写没有测", false)
+            SystemClock.sleep(1500)
+            check("允许后马上显示日程", (asked.view.findViewById<TextView>(R.id.card_detail).text).let { "允许" !in it })
+            // 上面有用户自己的日程，不留在屏幕上，也不截图
+            ui { (asked.view.parent as android.view.ViewGroup).removeView(asked.view) }
+        }
+        val event = say("下周三下午两点体检，加到日历").single()
+        check("日程先让用户确认，写明时间和日历", "体检" in event.title && "14:00" in event.detail && "提醒" in event.detail && "添加" in event.buttons)
+        press(event, "取消")
+
+        val calendars = android.provider.CalendarContract.Calendars.CONTENT_URI.buildUpon()
+            .appendQueryParameter(android.provider.CalendarContract.CALLER_IS_SYNCADAPTER, "true")
+            .appendQueryParameter(android.provider.CalendarContract.Calendars.ACCOUNT_NAME, "fangcun-test")
+            .appendQueryParameter(android.provider.CalendarContract.Calendars.ACCOUNT_TYPE, android.provider.CalendarContract.ACCOUNT_TYPE_LOCAL).build()
+        val calendar = targetContext.contentResolver.insert(calendars, android.content.ContentValues().apply {
+            put(android.provider.CalendarContract.Calendars.ACCOUNT_NAME, "fangcun-test")
+            put(android.provider.CalendarContract.Calendars.ACCOUNT_TYPE, android.provider.CalendarContract.ACCOUNT_TYPE_LOCAL)
+            put(android.provider.CalendarContract.Calendars.NAME, "fangcun-test")
+            put(android.provider.CalendarContract.Calendars.CALENDAR_DISPLAY_NAME, "方寸测试")
+            put(android.provider.CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL, android.provider.CalendarContract.Calendars.CAL_ACCESS_OWNER)
+            put(android.provider.CalendarContract.Calendars.OWNER_ACCOUNT, "fangcun-test")
+            put(android.provider.CalendarContract.Calendars.VISIBLE, 1)
+            put(android.provider.CalendarContract.Calendars.SYNC_EVENTS, 1)
+        }) ?: return check("建测试日历", false)
+        try {
+            val id = android.content.ContentUris.parseId(calendar)
+            val day = java.time.LocalDate.now().plusYears(3)
+            fun titles(date: java.time.LocalDate) = phone.events(date).filter { it.title.startsWith("方寸测试") }
+            val timed = phone.addEvent(id, "方寸测试开会", When.Moment(day.atTime(15, 0)))!!
+            val whole = phone.addEvent(id, "方寸测试全天", When.Moment(day.atStartOfDay(), allDay = true))!!
+            val events = titles(day)
+            check("写入后能查到，时间正确", events.map { it.title } == listOf("方寸测试全天", "方寸测试开会") && events[1].start == day.atTime(15, 0) && events[1].end == day.atTime(16, 0))
+            check("前后一天查不到", titles(day.minusDays(1)).isEmpty() && titles(day.plusDays(1)).isEmpty())
+            check("可以撤销", phone.removeEvent(timed) && phone.removeEvent(whole) && titles(day).isEmpty())
+        } finally {
+            check("删除测试日历", targetContext.contentResolver.delete(android.content.ContentUris.withAppendedId(calendars, android.content.ContentUris.parseId(calendar)), null, null) == 1)
+        }
+        check("看日程", say("明天有什么安排").single().let { "明天" in it.title && it.buttons.contains("打开日历") })
+    }
+
+    /** 用应用里的代码把量准确率的指令再跑一遍，结果由 agent/score.py 评分。 */
+    private fun everyCommand() {
+        val trial = File(targetContext.filesDir, "agent_trial.json")
+        if (!trial.exists()) return
+        val cases = org.json.JSONObject(trial.readText()).getJSONArray("cases")
+        val answers = org.json.JSONArray()
+        for (index in 0 until cases.length()) {
+            val question = cases.getJSONObject(index).getString("q")
+            val start = SystemClock.elapsedRealtime()
+            val done = java.util.concurrent.CountDownLatch(1)
+            val calls = org.json.JSONArray()
+            var text = ""
+            engine().act(AssistantTools.system(java.time.LocalDate.now()), question, {}, {}) { result ->
+                result?.getOrNull()?.let { reply ->
+                    reply.calls.forEach { calls.put(org.json.JSONObject().put("tool", it.name).put("args", org.json.JSONObject(it.arguments))) }
+                    text = reply.text
+                }
+                done.countDown()
+            }
+            done.await(120, java.util.concurrent.TimeUnit.SECONDS)
+            val ms = SystemClock.elapsedRealtime() - start
+            answers.put(org.json.JSONObject().put("q", question).put("calls", calls).put("text", text).put("firstMs", ms).put("ms", ms))
+        }
+        File(targetContext.filesDir, "agent_result.json").writeText(org.json.JSONArray().put(org.json.JSONObject().put("name", "said2（应用里的代码）").put("answers", answers)).toString())
+        report("  跑完 ${cases.length()} 句指令")
+    }
+
+    /** 只量模型选工具准不准，见 [AgentTrial]。 */
+    private fun agent() {
+        ready()
+        // 腾出内存，测试自己加载模型
+        (ChatSession::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(session) as ChatEngine).unload()
+        AgentTrial(targetContext, ::report).run()
+    }
+
+    /** 云端模型的界面和流程。服务器在电脑上，会把收到了什么写在回答里。 */
+    private fun cloud() {
+        ready()
+        if (Cloud.models.isEmpty()) return check("要用联网版测试", false)
+        val preferences = targetContext.getSharedPreferences("cloud", Context.MODE_PRIVATE)
+        val before = preferences.all
+        val local = session.model!! to session.accelerator
+        fun dialog() = field("dialog") as android.app.Dialog?
+        fun button(which: Int) = ui { (dialog() as android.app.AlertDialog).getButton(which).performClick() }
+        fun received() = java.net.URL("http://127.0.0.1:18080/count").readText().toInt()
+        fun status() = activity.findViewById<TextView>(R.id.status).let { if (it.isShown) it.text.toString() else "" }
+        try {
+            check("连得上模拟服务器", received() >= 0)
+            if (session.inCloud) switch(session.models.first { it.cloud == null }, Accelerator.NPU)
+            ui { session.newChat() }
+            preferences.edit().clear().commit()
+
+            click(R.id.model)
+            shot("cloud_models")
+            ui { MainActivity::class.java.getDeclaredMethod("showCloudSettings", Function0::class.java).apply { isAccessible = true }.invoke(activity, {}) }
+            shot("cloud_settings")
+            button(android.app.AlertDialog.BUTTON_POSITIVE)
+            check("没填 API Key 不能保存", dialog()!!.isShowing && !Cloud.hasKey(targetContext))
+            ui {
+                dialog()!!.findViewById<EditText>(R.id.cloud_key).setText("test-key-123")
+                dialog()!!.findViewById<EditText>(R.id.cloud_address).setText("https://example.com/v1")
+            }
+            button(android.app.AlertDialog.BUTTON_POSITIVE)
+            check("不是百炼的地址不能保存", dialog()!!.isShowing && !Cloud.hasKey(targetContext))
+            ui { dialog()!!.findViewById<EditText>(R.id.cloud_address).setText("http://127.0.0.1:18080/v1") }
+            button(android.app.AlertDialog.BUTTON_POSITIVE)
+            check("保存 API Key", !dialog()!!.isShowing && Cloud.hasKey(targetContext))
+            val file = File(targetContext.dataDir, "shared_prefs/cloud.xml")
+            SystemClock.sleep(500)
+            check("API Key 加密保存", file.exists() && "test-key" !in file.readText())
+
+            ask("我叫小刚，请记住我的名字。")
+            val count = received()
+            val cloudModel = session.models.first { it.cloud != null }
+            ui { session.select(cloudModel, Accelerator.CLOUD) }
+            check("切到云端不用加载", session.phase is Phase.Ready && session.inCloud)
+            check("一直显示云端标记：${status()}", "云端" in status())
+            type("你好")
+            check("本地对话发给云端前先问", dialog()!!.isShowing && session.needsConsent && received() == count)
+            shot("cloud_consent")
+            button(android.app.AlertDialog.BUTTON_NEGATIVE)
+            check("取消就不发，输入的内容还在", session.chat.messages.size == 2 && received() == count && activity.findViewById<EditText>(R.id.input).text.toString() == "你好")
+            click(R.id.send)
+            button(android.app.AlertDialog.BUTTON_POSITIVE)
+            waitFor("发出去") { session.chat.messages.size == 4 }
+            ready()
+            val first = session.chat.messages.last()
+            report("  答：${first.text}（${first.note}）")
+            check("带上了前面的对话", "3 条" in first.text && "小刚" in first.text && "key=ok" in first.text)
+            check("回答正常结束", first.note.startsWith("首字"))
+            shot("cloud_chat")
+            check("同意过就不再问", "5 条" in ask("再说一次"))
+            check("记录用量", Cloud.usedTokens(targetContext, cloudModel.fileName) > 0 && session.chat.usedTokens > 0)
+
+            attach { canvas, paint -> canvas.drawCircle(1500f, 1500f, 800f, paint) }
+            check("能发图片", "图片 1 张" in ask("这是什么？"))
+            check("旧图片不重发", "图片 0 张" in ask("还记得吗？"))
+            ui { session.newChat() }
+            switch(local.first, local.second)
+            attach { canvas, paint -> canvas.drawCircle(1500f, 1500f, 800f, paint) }
+            type("详细描述这张图片")
+            waitFor("出字") { session.chat.messages.last().text.isNotBlank() }
+            click(R.id.send)
+            ready()
+            ui { session.select(cloudModel, Accelerator.CLOUD) }
+            ui { lastRow(0).findViewById<View>(R.id.retry).performClick() }
+            check("重试会重发图片时说清楚", dialog()!!.isShowing && "上一个问题里的图片" in dialog()!!.findViewById<TextView>(android.R.id.message).text)
+            button(android.app.AlertDialog.BUTTON_POSITIVE)
+            ready()
+            check("同意后重发了图片", "图片 1 张" in session.chat.messages.last().text)
+
+            type("慢慢说")
+            waitFor("出字") { session.chat.messages.last().text.isNotBlank() }
+            val start = SystemClock.elapsedRealtime()
+            click(R.id.send)
+            ready()
+            val stopped = SystemClock.elapsedRealtime() - start
+            check("马上停止（$stopped 毫秒）", stopped < 500 && session.chat.messages.last().note == "已停止")
+
+            for ((question, expected) in listOf("额度用完" to "免费额度用完", "钥匙不对" to "API Key 不对", "断开" to "网络中断")) {
+                type(question)
+                ready()
+                check("说清楚错误：${session.chat.messages.last().note}", expected in session.chat.messages.last().note)
+            }
+            shot("cloud_error")
+
+            val beforePanel = received()
+            check("划词仍用本地模型", "合同" in process(TextTask.TRANSLATE, "Please bring the printed contract.") && received() == beforePanel)
+            closePanel()
+            check("划词以后聊天仍在云端", session.inCloud && "条" in ask("还在吗"))
+
+            ui { session.compact() }
+            ready()
+            check("云端压缩", session.chat.summary.isNotEmpty())
+            click(R.id.context)
+            shot("cloud_context")
+            ui { dialog()!!.dismiss() }
+
+            ui { session.newChat() }
+            check("新对话直接发，不用问", "1 条" in ask("你好"))
+            switch(local.first, local.second)
+            check("换回本地后没有云端标记", "云端" !in status())
+            ask("我住在苏州。")
+            ui { session.select(cloudModel, Accelerator.CLOUD) }
+            check("本地又聊过，要重新问", session.needsConsent)
+
+            check("重启后还是云端", ModelStore.selectedCloud(targetContext) == cloudModel)
+            check("划词记着原来的本地模型", ModelStore.selected(targetContext) == local)
+            ui { session.removeCloudKey() }
+            ready()
+            check("删掉 Key 后换回本地模型", !session.inCloud && session.model!!.cloud == null && !Cloud.hasKey(targetContext))
+        } finally {
+            preferences.edit().clear().apply {
+                before.forEach { (key, value) -> if (value is Long) putLong(key, value) else putString(key, value as String) }
+            }.commit()
+        }
+    }
 
     private fun images() {
         ready()

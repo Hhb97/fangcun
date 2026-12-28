@@ -161,7 +161,7 @@ class TextActivity : Activity() {
             is ChatEngine.End.Done -> if (result.isEmpty()) "没有得到结果。" else ""
             ChatEngine.End.Stopped -> "已停止。"
             ChatEngine.End.Repeating -> "模型开始重复，已自动停止。"
-            ChatEngine.End.ContextFull -> "达到长度上限，结果不完整。"
+            ChatEngine.End.ContextFull, is ChatEngine.End.Truncated -> "达到长度上限，结果不完整。"
             is ChatEngine.End.Failed -> "处理失败：${end.error.message}"
         }
         if (result.isEmpty()) return fail(problem, R.string.answer_again) { start(task) }
