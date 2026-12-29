@@ -29,7 +29,9 @@ import java.io.File
  * 加上 `-e mode images` 只测图片提问，`-e mode voice` 只测语音提问，
  * `-e mode interactions` 只测侧栏、编辑、重试和滚动，`-e mode text` 只测划词处理，
  * `-e mode compare` 用同一批问题比较所有已导入模型的速度、内存和回答，`-e mode sizes` 测每档会话长度的内存和等待时间，
- * `-e model gemma-4` 只用文件名包含它的模型测图片、语音、划词和比较，
+ * `-e model gemma-4` 只用文件名包含它的模型测图片、语音、划词和比较，比较时还可以加 `-e hardware CPU` 只测一种硬件，
+ * `-e mode kept` 只测几个对话轮流提问时会不会串，`-e mode speed` 让 Gemma 4 在 CPU 和 NPU 上轮流测速度，`-e mode judge` 让两边回答同一批短问题，
+ * `-e mode flags` 比较 LiteRT-LM 的各个 NPU 加速开关，
  * `-e mode context` 只测上下文用量和自动压缩，`-e mode storage` 只测存储和旧数据导入，
  * `-e mode preload` 只测提前重读旧对话，
  * `-e mode cloud` 只测云端模型，要用联网版，并先在电脑上运行 mock_cloud.py 和 `adb reverse tcp:18080 tcp:18080`，不连真正的百炼，
@@ -48,11 +50,13 @@ class DeviceTest : Instrumentation() {
     private var failures = 0
     private var mode = ""
     private var only = ""
+    private var hardware = ""
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         mode = arguments?.getString("mode").orEmpty()
         only = arguments?.getString("model").orEmpty()
+        hardware = arguments?.getString("hardware").orEmpty()
         start()
     }
 
@@ -73,6 +77,14 @@ class DeviceTest : Instrumentation() {
                 Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
             waitFor("界面启动") { ::activity.isInitialized }
+            // 界面会自己开关窗口的常亮标志，这里用另一种方式，测试期间一直亮屏
+            ui { activity.window.decorView.keepScreenOn = true }
+            // 用户上次可能选了云端模型，测试的话不能发出去，也不能用掉额度。选择最后会恢复
+            if (mode != "cloud") {
+                ready()
+                if (session.model?.cloud != null) ModelStore.selected(targetContext)!!.let { (model, accelerator) -> switch(model, accelerator) }
+                check("用的是本地模型", session.model?.cloud == null)
+            }
             if (only.isNotEmpty() && mode != "compare") {
                 ready()
                 val model = session.models.first { only in it.fileName }
@@ -81,6 +93,10 @@ class DeviceTest : Instrumentation() {
             when (mode) {
                 "loops" -> loops()
                 "compare" -> compare()
+                "kept" -> kept()
+                "flags" -> flags()
+                "speed" -> speed()
+                "judge" -> judge()
                 "sizes" -> sizes()
                 "images" -> images()
                 "voice" -> voice()
@@ -1422,7 +1438,7 @@ class DeviceTest : Instrumentation() {
         try {
             for (candidate in session.models.filter { only in it.fileName }) {
                 var judged = false
-                for (hardware in candidate.accelerators) {
+                for (hardware in candidate.accelerators.filter { hardware.isEmpty() || it.name == hardware }) {
                     val name = "${candidate.name} $hardware"
                     ui { session.select(candidate, hardware) }
                     waitFor("加载 $name", 300_000) { session.phase !is Phase.Loading }
@@ -1456,6 +1472,130 @@ class DeviceTest : Instrumentation() {
         }
     }
 
+    /** 轮流测两遍，手机的状态对两边一样。 */
+    private fun speed() {
+        ready()
+        val model = session.model!!
+        val accelerator = session.accelerator
+        val passage = "清晨的集市刚刚开张，卖菜的老人把新摘的青菜一把一把码整齐，水珠还挂在叶子上。街角的面馆飘出热气，赶路的人停下来要一碗面，边吃边看手里的报纸。"
+        try {
+            for (round in 1..2) for (hardware in listOf(Accelerator.CPU, Accelerator.NPU)) {
+                val candidate = session.models.first { it.name == "Gemma 4 E2B" && hardware in it.accelerators }
+                ui { session.select(candidate, hardware) }
+                waitFor("加载 $hardware", 300_000) { session.phase !is Phase.Loading }
+                generate("warm", "你好")
+                val short = generate("short", "写一篇关于环保的短文，一百五十字左右")
+                val long = generate("long", TextTask.SUMMARIZE.prompt(passage.repeat(12)))
+                report("@@ 第 $round 遍 $hardware | 加载 ${(session.phase as? Phase.Ready)?.loadMs} 毫秒 | 短问题首字 ${short.firstMs} 毫秒，%.1f 字段/秒 | 长文首字 ${long.firstMs} 毫秒，%.1f 字段/秒"
+                    .format(short.tokensPerSecond, long.tokensPerSecond))
+            }
+        } finally {
+            ui { session.select(model, accelerator) }
+            waitFor("恢复原来的模型", 300_000) { session.phase !is Phase.Loading }
+        }
+    }
+
+    private fun judge() {
+        ready()
+        val model = session.model!!
+        val accelerator = session.accelerator
+        val questions = loopQuestions.slice(6..7) + judgeQuestions + listOf(
+            "水的化学式是什么？一个水分子里有几个原子？",
+            "今天是星期三，再过 10 天是星期几？",
+            "“画蛇添足”是什么意思？用一句话说明，再造一个句子。",
+            "Who wrote Pride and Prejudice? Answer in one sentence.",
+        )
+        try {
+            for (hardware in listOf(Accelerator.CPU, Accelerator.NPU)) {
+                ui { session.select(session.models.first { it.name == "Gemma 4 E2B" && hardware in it.accelerators }, hardware) }
+                waitFor("加载 $hardware", 300_000) { session.phase !is Phase.Loading }
+                questions.forEachIndexed { index, question ->
+                    val run = generate("q$index", question)
+                    report("@@ J$index $hardware | ${run.end} | " + run.text.trim().replace("\n", "⏎"))
+                }
+            }
+        } finally {
+            ui { session.select(model, accelerator) }
+            waitFor("恢复原来的模型", 300_000) { session.phase !is Phase.Loading }
+        }
+    }
+
+    /** 逐个打开 NPU 的加速开关，看速度，并核对生成的文字不变。 */
+    @OptIn(com.google.ai.edge.litertlm.ExperimentalApi::class)
+    private fun flags() {
+        ready()
+        engine().unload()
+        val model = session.models.first { only in it.fileName }
+        val flags = com.google.ai.edge.litertlm.ExperimentalFlags
+        val steps = listOf<Pair<String, () -> Unit>>(
+            "默认" to {},
+            "取样" to { flags.enableNeonForNpuGreedySampling = true },
+            "取样、遮罩" to { flags.useHwMaskingForNpu = true },
+            "全部打开" to { flags.useHwCacheUpdateForNpu = true; flags.useHwPleForNpu = true },
+        )
+        com.google.ai.edge.litertlm.Engine.setNativeMinLogSeverity(com.google.ai.edge.litertlm.LogSeverity.VERBOSE)
+        val questions = listOf("写一篇关于环保的短文，一百五十字左右", "用一句话解释为什么天空是蓝色的")
+        val penalty = model.repetitionPenalty?.let { com.google.ai.edge.litertlm.RepetitionPenaltyConfig(repetitionPenalty = it, windowSize = 64) }
+        var expected = emptyList<String>()
+        try {
+            for ((name, open) in steps) {
+                open()
+                val start = SystemClock.elapsedRealtime()
+                val config = com.google.ai.edge.litertlm.EngineConfig(model.file.path, com.google.ai.edge.litertlm.Backend.NPU(targetContext.applicationInfo.nativeLibraryDir),
+                    maxNumTokens = model.contextTokens, cacheDir = targetContext.cacheDir.path)
+                com.google.ai.edge.litertlm.Engine(config).use { engine ->
+                    engine.initialize()
+                    val loadMs = SystemClock.elapsedRealtime() - start
+                    val speeds = mutableListOf<String>()
+                    val texts = questions.map { question ->
+                        val sampler = com.google.ai.edge.litertlm.SamplerConfig(topK = 1, topP = 1.0, temperature = 1.0)
+                        engine.createConversation(com.google.ai.edge.litertlm.ConversationConfig(samplerConfig = sampler)).use { chat ->
+                            val times = mutableListOf<Long>()
+                            val asked = SystemClock.elapsedRealtime()
+                            val text = StringBuilder()
+                            kotlinx.coroutines.runBlocking {
+                                chat.sendMessageStream(com.google.ai.edge.litertlm.Contents.of(question), repetitionPenaltyConfig = penalty).collect {
+                                    times += SystemClock.elapsedRealtime()
+                                    text.append(it.contents.toString())
+                                }
+                            }
+                            speeds += "首字 ${times.first() - asked} 毫秒，%.1f 字段/秒（${times.size}）".format((times.size - 1) * 1000.0 / (times.last() - times.first()))
+                            text.toString()
+                        }
+                    }
+                    if (expected.isEmpty()) expected = texts
+                    report("@@ $name | 加载 $loadMs 毫秒 | ${speeds.joinToString(" | ")}")
+                    check("$name：文字与默认一样", texts == expected)
+                    if (texts != expected) report("  ${texts.joinToString(" || ").take(300).replace("\n", "⏎")}")
+                }
+            }
+        } finally {
+            flags.useHwCacheUpdateForNpu = null
+            flags.useHwMaskingForNpu = null
+            flags.enableNeonForNpuGreedySampling = null
+            flags.useHwPleForNpu = null
+        }
+    }
+
+    /** 引擎会同时留着几个对话，轮流提问时各自的内容不能混在一起。 */
+    private fun kept() {
+        ready()
+        val facts = listOf("小明" to "蓝鲸", "小红" to "松鼠", "小刚" to "海鸥")
+        val histories = facts.map { mutableListOf<ChatEngine.Turn>() }
+        fun say(index: Int, question: String): String {
+            val run = generate("kept$index", question, history = histories[index].toList())
+            histories[index] += ChatEngine.Turn(ChatEngine.Question(question), run.text)
+            return run.text.trim()
+        }
+        facts.forEachIndexed { index, (name, animal) -> say(index, "我叫$name，我最喜欢的动物是$animal。请记住，只回答“记住了”。") }
+        for (round in 1..2) facts.forEachIndexed { index, (name, animal) ->
+            val answer = say(index, if (round == 1) "我叫什么名字？只回答名字。" else "我最喜欢什么动物？只回答动物。")
+            val right = if (round == 1) name else animal
+            val others = facts.filter { it.first != name }.map { if (round == 1) it.first else it.second }
+            check("第 $round 轮，对话 ${index + 1} 没有串：${answer.take(40)}", right in answer && others.none { it in answer })
+        }
+    }
+
     private val judgeQuestions = listOf(
         TextTask.TRANSLATE.prompt("The board postponed the vote after two members raised concerns about the budget, but the chair insisted that the project would still break ground this spring."),
         TextTask.TRANSLATE.prompt("这事儿说大不大，说小不小，你先别急着答应，等我回来咱们当面商量。"),
@@ -1467,7 +1607,7 @@ class DeviceTest : Instrumentation() {
         "把下面的内容整理成 JSON，只输出 JSON：张三，28 岁，住在上海，喜欢爬山和摄影。",
     )
 
-    private fun generate(id: String, question: String, timeoutSeconds: Long = 180): Run {
+    private fun generate(id: String, question: String, timeoutSeconds: Long = 180, history: List<ChatEngine.Turn> = emptyList()): Run {
         val engine = ChatSession::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(session) as ChatEngine
         val text = StringBuffer()
         val done = java.util.concurrent.CompletableFuture<ChatEngine.End>()
@@ -1477,7 +1617,7 @@ class DeviceTest : Instrumentation() {
         var pieces = 0
         var enough = false
         lateinit var request: ChatEngine.Request
-        request = engine.send("compare-$id", "", emptyList(), ChatEngine.Question(question), onText = {
+        request = engine.send("compare-$id", "", history, ChatEngine.Question(question), onText = {
             last = SystemClock.elapsedRealtime()
             if (pieces++ == 0) first = last
             text.append(it)

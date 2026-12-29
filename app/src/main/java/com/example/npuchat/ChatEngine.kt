@@ -11,6 +11,8 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.Message as ModelMessage
 import com.google.ai.edge.litertlm.OpenApiTool
 import com.google.ai.edge.litertlm.RepetitionPenaltyConfig
@@ -122,6 +124,9 @@ class ChatEngine private constructor(context: Context) {
                 val start = System.nanoTime()
                 val result = runCatching {
                     val cpu = Backend.CPU(threadCount = CPU_THREADS)
+                    // 只影响 NPU：挑下一个字时用更快的指令，结果不变。实测 Gemma 4 从每秒 12 个字段提到 17 个
+                    @OptIn(ExperimentalApi::class)
+                    ExperimentalFlags.enableNeonForNpuGreedySampling = true
                     val backend = when (accelerator) {
                         Accelerator.NPU -> Backend.NPU(nativeLibraryDir)
                         Accelerator.GPU -> Backend.GPU()

@@ -104,6 +104,15 @@ object ModelStore {
             preferCpu = true,
             contextChoices = listOf(4096, 8192, 16384, 32768),
         ),
+        // 用 npu/gemma4-mt6993 分支的脚本编译和拼接，长度编译前就固定了
+        Known(
+            "Gemma 4 E2B",
+            "gemma-4-E2B-it.mediatek.mt6993.litertlm",
+            "c80cd8dc80503cf5dc500f3ffc685b46f8beaca29a6247c4bc4a60512ec7ba76",
+            4096,
+            repetitionPenalty = null,
+            audioTokensPerSecond = 25.0,
+        ),
         Known(
             "Gemma 3 1B",
             "Gemma3-1B-IT_q4_ekv1280_mt6993.litertlm",

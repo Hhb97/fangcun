@@ -35,7 +35,12 @@ class AgentTrial(private val context: Context, private val report: (String) -> U
         val output = File(context.filesDir, "agent_result.json")
         val results = JSONArray()
         val model = ModelStore.list(context).first { trial.getString("model") in it.fileName }
-        val backend = if (trial.optString("backend") == "GPU") Backend.GPU() else Backend.CPU(threadCount = 6)
+        val backend = when {
+            ModelStore.chipOf(model.fileName) != null -> Backend.NPU(context.applicationInfo.nativeLibraryDir)
+            trial.optString("backend") == "GPU" -> Backend.GPU()
+            else -> Backend.CPU(threadCount = 6)
+        }
+        ExperimentalFlags.enableNeonForNpuGreedySampling = true
         val engine = Engine(EngineConfig(model.file.path, backend, null, null, maxNumTokens = 4096, cacheDir = context.cacheDir.path))
         engine.use {
             engine.initialize()
