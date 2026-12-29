@@ -4,10 +4,10 @@ import re
 import statistics
 import sys
 
-from cases import DEV, HELD
+from cases import DEV, HELD, NEW, NEW_HELD
 from when import parse
 
-EXPECTED = dict(DEV + HELD)
+EXPECTED = dict(DEV + HELD + NEW + NEW_HELD)
 
 
 def argument(want, got, said):

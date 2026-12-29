@@ -1,9 +1,11 @@
-"""生成手机上用的 agent_trial.json：python make.py dev|held|all 写法... > agent_trial.json"""
+"""生成手机上用的 agent_trial.json：python make.py dev|held|all|new|new_held|every 写法... > agent_trial.json
+
+不写写法时只有指令，给 `-e mode commands` 用：工具和说明都用应用里的。第二版的工具只在应用里，不在这里。"""
 import datetime
 import json
 import sys
 
-from cases import DEV, HELD
+from cases import DEV, HELD, NEW, NEW_HELD
 
 TODAY = datetime.date(2026, 12, 28)
 WEEK = "一二三四五六日"
@@ -72,6 +74,6 @@ if __name__ == "__main__":
     for name in sys.argv[2:]:
         variant, _, option = name.partition("+")
         runs.append(dict(name=name, constrained=option == "constrained", **VARIANTS[variant]()))
-    cases = [{"q": q} for q, _ in ({"held": HELD, "dev": DEV, "all": DEV + HELD}[sys.argv[1]])]
+    cases = [{"q": q} for q, _ in ({"held": HELD, "dev": DEV, "all": DEV + HELD, "new": NEW, "new_held": NEW_HELD, "every": DEV + HELD + NEW + NEW_HELD}[sys.argv[1]])]
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(dict(model="gemma-4", runs=runs, cases=cases, results=RESULTS), ensure_ascii=False))

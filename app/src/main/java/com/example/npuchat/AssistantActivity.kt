@@ -23,7 +23,8 @@ import java.time.LocalDateTime
 
 /**
  * 用一句话操作手机。Gemma 4 只决定用哪个工具，做了什么由卡片显示，不用模型自己的说法，因为它有时会说错。
- * 会留下东西的操作（闹钟、倒计时、日程）要用户点了才执行。每句话单独处理，不记得上一句，内容也不保存。
+ * 会留下东西的操作（闹钟、倒计时、日程）要用户点了才执行。
+ * 模型每次只看一句话，“改成 4 点”改的是哪一条由程序记着，见 [recent]。离开这一页就忘掉，内容也不保存。
  */
 class AssistantActivity : Activity() {
     private lateinit var engine: ChatEngine
@@ -139,11 +140,13 @@ class AssistantActivity : Activity() {
             return
         }
         input.text.clear()
+        val direct = AssistantTools.direct(question, recent.map { title(it.step) + note(it.step) }, LocalDateTime.now())
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(input.windowToken, 0)
         findViewById<View>(R.id.assistant_empty).visibility = View.GONE
         val bubble = layoutInflater.inflate(R.layout.message_user, list, false)
         bubble.findViewById<TextView>(R.id.text).text = question
         list.addView(bubble)
+        if (direct != null) return show(direct, alone = false, run = ++runCount)
         val reply = ReplyView(this, null)
         reply.showWaiting("正在想")
         waiting = reply
@@ -170,17 +173,18 @@ class AssistantActivity : Activity() {
                     runOnUiThread {
                         if (count != runCount) return@runOnUiThread
                         val now = LocalDateTime.now()
-                        val fresh = calls.map { AssistantTools.step(it, question, now) }.distinct() - steps.toSet()
+                        val found = calls.map { AssistantTools.step(it, question, now) }.distinct() - steps.toSet()
+                        val fresh = found.filterNot { AssistantTools.isRepeated(it, steps + found) }
                         steps += fresh
                         // 打开应用会离开这里，放到最后
                         list.removeView(reply)
-                        fresh.filter { it !is Step.OpenApp }.forEach { show(it, alone = false) }
+                        fresh.filter { it !is Step.OpenApp }.forEach { show(it, alone = false, run = count) }
                         reply.showWaiting("正在看还有没有别的事")
                         list.addView(reply)
                         scrollToEnd()
                     }
                 },
-                onEnd = { result -> runOnUiThread { if (count == runCount) finish(steps, reply, result) } },
+                onEnd = { result -> runOnUiThread { if (count == runCount) finish(steps, reply, result, count) } },
             )
         }
     }
@@ -194,7 +198,7 @@ class AssistantActivity : Activity() {
         card("已停止", "")
     }
 
-    private fun finish(steps: List<Step>, reply: ReplyView, result: Result<ChatEngine.Reply>?) {
+    private fun finish(steps: List<Step>, reply: ReplyView, result: Result<ChatEngine.Reply>?, run: Int) {
         busy = false
         waiting = null
         val answer = result?.getOrNull()
@@ -204,8 +208,8 @@ class AssistantActivity : Activity() {
                 list.removeView(reply)
                 val apps = steps.filterIsInstance<Step.OpenApp>()
                 // 还有卡片等着确认，或者要打开几个应用时，不自动打开，免得盖住
-                val alone = apps.size == 1 && steps.none { it is Step.SetAlarm || it is Step.SetTimer || it is Step.AddEvent }
-                apps.forEach { show(it, alone) }
+                val alone = apps.size == 1 && steps.none { it is Step.SetAlarm || it is Step.SetTimer || it is Step.AddEvent || it is Step.ChangeLast || it is Step.RemindBefore }
+                apps.forEach { show(it, alone, run) }
             }
             answer == null -> {
                 list.removeView(reply)
@@ -257,12 +261,69 @@ class AssistantActivity : Activity() {
         return card
     }
 
-    private fun show(step: Step, alone: Boolean) {
+    /** 已经加进日历的日程，[step] 是日历里现在的样子。改几次都是同一条。 */
+    private class Saved(val event: Uri, var step: Step.AddEvent)
+
+    /** 一张等用户确认的卡片，之后还可以说“改成 4 点”。 */
+    private inner class Item(
+        var step: Step,
+        val card: Card,
+        /** 改之前的那一条。 */
+        val previous: Item? = null,
+        var saved: Saved? = null,
+        /** 可以换成的其他日程，只有会前提醒才有。 */
+        val more: List<Button> = emptyList(),
+    ) {
+        /** 已经交给系统时钟，方寸收不回来了。 */
+        var sent = false
+
+        /** 系统时钟里还留着改之前的那个，要用户自己删。 */
+        val leftover: Boolean get() = previous?.let { it.sent || it.leftover } == true
+    }
+
+    /** 最近一句能改的话留下的卡片，一句话可能有几张。 */
+    private var recent = mutableListOf<Item>()
+    private var recentRun = 0
+
+    private fun confirm(item: Item, run: Int) {
+        if (run != recentRun) recent = mutableListOf()
+        recentRun = run
+        recent.removeAll { it.card === item.card }
+        recent += item
+        confirm(item)
+    }
+
+    private fun confirm(item: Item) = when (val step = item.step) {
+        is Step.SetAlarm -> confirmAlarm(item, step)
+        is Step.SetTimer -> confirmTimer(item, step)
+        is Step.AddEvent -> confirmEvent(item, step)
+        else -> Unit
+    }
+
+    private fun title(step: Step): String {
+        val today = LocalDate.now()
+        return when (step) {
+            is Step.SetAlarm -> "闹钟 · " + if (step.days.isEmpty()) When.describe(step.moment.at, today) else "${When.describe(step.days)} ${clock(step.moment.at)}"
+            is Step.SetTimer -> "倒计时 · ${When.describe(step.seconds)}"
+            is Step.AddEvent -> "日程 · ${step.title}"
+            else -> ""
+        }
+    }
+
+    private fun note(step: Step) = when (step) {
+        is Step.SetAlarm -> step.label
+        is Step.SetTimer -> step.label
+        else -> ""
+    }
+
+    private fun clock(at: LocalDateTime) = "%02d:%02d".format(at.hour, at.minute)
+
+    private fun show(step: Step, alone: Boolean, run: Int) {
         val card = card("", "")
         when (step) {
-            is Step.SetAlarm -> confirmAlarm(card, step)
-            is Step.SetTimer -> confirmTimer(card, step)
-            is Step.AddEvent -> confirmEvent(card, step)
+            is Step.SetAlarm, is Step.SetTimer, is Step.AddEvent -> confirm(Item(step, card), run)
+            is Step.ChangeLast -> changeLast(card, step, run)
+            is Step.RemindBefore -> remindBefore(card, step, run)
             is Step.ListEvents -> listEvents(card, step.date)
             is Step.OpenApp -> openApp(card, step.name, alone)
             is Step.Flashlight -> flashlight(card, step.on)
@@ -272,80 +333,194 @@ class AssistantActivity : Activity() {
         }
     }
 
+    private fun changeLast(card: Card, step: Step.ChangeLast, run: Int) {
+        if (recent.isEmpty()) return card.update("改刚才那条", "没有可以改的。只能改刚才在这里说的闹钟、倒计时或日程，请把要做的事说完整。")
+        val question = step.question
+        val named = recent.filter {
+            when (it.step) {
+                is Step.SetAlarm -> "闹钟" in question
+                is Step.SetTimer -> "计时" in question
+                else -> "日程" in question || "日历" in question
+            }
+        }.ifEmpty { recent }
+        val now = LocalDateTime.now()
+        val changed = named.map { it to AssistantTools.change(it.step, step, now) }
+        val usable = changed.filter { it.second !is Step.Unable }
+        fun apply(old: Item, new: Step) {
+            // 还没执行的直接作废，已经执行的等新的点了再说
+            if (!old.sent && old.saved?.step != old.step) old.card.update(title(old.step), "已改，见下面。")
+            confirm(Item(new, card, previous = old, saved = old.saved), run)
+        }
+        when (usable.size) {
+            0 -> (changed.first().second as Step.Unable).let { card.update(it.title, it.reason) }
+            1 -> usable.single().let { (old, new) -> apply(old, new) }
+            else -> card.update("改刚才那条", "要改哪一个？", *usable.map { (old, new) -> Button(title(old.step)) { apply(old, new) } }.toTypedArray())
+        }
+    }
+
+    /** 从日历里找到那个日程，算出提醒的时间，再让用户确认。 */
+    private fun remindBefore(card: Card, step: Step.RemindBefore, run: Int) {
+        val now = LocalDateTime.now()
+        val today = now.toLocalDate()
+        val title = "提前提醒"
+        // 刚说的日程可能还没加进日历，也算上
+        val pending = recent.filter { it.saved == null }.mapNotNull { it.step as? Step.AddEvent }.filter { !it.moment.allDay && it.eventAt == null }.map { it.title to it.moment.at }
+        // 刚说完一个日程，再说“提前10分钟提醒我”，就是说它
+        if (step.event.isEmpty() && step.date == null) recent.map { it.step }.filterIsInstance<Step.AddEvent>().singleOrNull { !it.moment.allDay && it.eventAt == null }?.let { event ->
+            return when (val found = AssistantTools.reminder(event.title, event.moment.at, step, now)) {
+                is Step.Unable -> card.update(found.title, found.reason)
+                else -> confirm(Item(found, card), run)
+            }
+        }
+        val here = pending.filter { step.date == null || it.second.toLocalDate() == step.date }
+        if (!phone.canUseCalendar() && here.isEmpty()) return card.update(title, "要先允许方寸读取日历，才能找到那个日程。内容只在手机上查看。", Button("去允许", primary = true) {
+            withCalendar { granted -> if (granted) remindBefore(card, step, run) else card.update(title, "没有日历权限，找不到日程。可以直接说几点提醒，例如“明天9点半提醒我”。", permissionSettings) }
+        })
+        val saved = if (!phone.canUseCalendar()) emptyList() else runCatching { phone.events(step.date ?: today, if (step.date == null) SEARCH_DAYS else 1) }
+            .getOrElse { return card.update(title, "没能读取日历。") }.filter { !it.allDay }.map { it.title to it.start }
+        val coming = (saved + here).distinct().filter { it.second > now }.sortedBy { it.second }
+        // 说了“下午的会”就先在下午找
+        val events = coming.filter { step.hours == null || it.second.hour in step.hours }.ifEmpty { coming }
+        val day = step.date?.let { When.describe(it, today) } ?: "最近 $SEARCH_DAYS 天"
+        if (events.isEmpty()) return card.update(title, "$day 没有还没开始、写明了几点的日程。可以直接说几点提醒，例如“明天9点半提醒我”。")
+        val picked = AssistantTools.pick(step.event, events)
+        fun name(event: Pair<String, LocalDateTime>) =
+            "${if (step.date == null) "${event.second.monthValue}月${event.second.dayOfMonth}日 " else ""}${clock(event.second)} ${event.first.take(12)}"
+        fun choose(event: Pair<String, LocalDateTime>) {
+            val others = picked.events.filter { it != event }.take(MAX_OTHERS).map { other -> Button("换成 ${name(other)}") { choose(other) } }
+            when (val found = AssistantTools.reminder(event.first, event.second, step, LocalDateTime.now())) {
+                is Step.Unable -> card.update(found.title, found.reason, *others.toTypedArray())
+                else -> confirm(Item(found, card, more = others), run)
+            }
+        }
+        if (picked.sure) choose(picked.events.first())
+        else card.update(title, "$day 没找到“${step.event}”，要在哪个日程之前提醒？", *picked.events.take(MAX_OTHERS + 1).map { Button(name(it)) { choose(it) } }.toTypedArray())
+    }
+
     private fun warning(doubtful: Boolean) = if (doubtful) "模型记下的时间和你说的不完全一样，请仔细核对。" else ""
 
-    private fun confirmAlarm(card: Card, step: Step.SetAlarm) {
+    private fun swap(item: Item, moment: When.Moment, label: String): Button? = moment.other?.let { other ->
+        Button("改成 $label") {
+            val new = When.Moment(other, moment.at)
+            item.step = when (val step = item.step) {
+                is Step.SetAlarm -> step.copy(moment = new)
+                is Step.AddEvent -> step.copy(moment = new)
+                else -> step
+            }
+            confirm(item)
+        }
+    }
+
+    private fun confirmAlarm(item: Item, step: Step.SetAlarm) {
+        val card = item.card
         val today = LocalDate.now()
         val at = step.moment.at
-        val other = step.moment.other
+        val title = title(step)
+        val leftover = if (item.leftover) "\n原来的闹钟还在，方寸删不了，设好这个以后请到时钟里删掉。" else ""
+        val note = listOfNotNull(
+            step.eventAt?.let { "日程 ${When.describe(it, today)} 开始" },
+            if (step.days.isEmpty()) null else "下次响：${When.describe(at, today)}",
+            if (step.days == listOf(1, 2, 3, 4, 5)) "法定节假日也会响，要自己关" else null,
+            "备注：${step.label}",
+        ).joinToString("\n")
         val buttons = listOfNotNull(
             Button("设闹钟", primary = true) {
                 // 卡片放久了，这个钟点可能已经过了，再设就会变成第二天
-                if (at <= LocalDateTime.now()) card.update("闹钟 · ${When.describe(at, today)}", "这个时间已经过了，没有设。")
-                else if (start(phone.alarmIntent(at, step.label), card)) {
-                    card.update("闹钟 · ${When.describe(at, today)}", "已交给系统时钟。", openClock)
+                if (step.days.isEmpty() && at <= LocalDateTime.now()) card.update(title, "这个时间已经过了，没有设。")
+                else if (start(phone.alarmIntent(at, step.label, step.days), card)) {
+                    item.sent = true
+                    card.update(title, "已交给系统时钟。$leftover", openClock)
                     card.view.postDelayed({
-                        if (phone.isNextAlarm(at)) card.update("闹钟 · ${When.describe(at, today)}", "已设好，下一个响的就是它。", openClock)
-                        else card.update("闹钟 · ${When.describe(at, today)}", "已交给系统时钟。如果前面没有别的闹钟，请到时钟里看一下设好没有。", openClock)
+                        if (phone.isNextAlarm(at)) card.update(title, "已设好，下一个响的就是它。$leftover", openClock)
+                        else card.update(title, "已交给系统时钟。如果前面没有别的闹钟，请到时钟里看一下设好没有。$leftover", openClock)
                     }, 1500)
                 }
             },
-            other?.let { Button("改成 ${When.describe(it, today)}") { confirmAlarm(card, step.copy(moment = When.Moment(it, at))) } },
-            cancel(card, "闹钟 · ${When.describe(at, today)}"),
-        )
-        card.update("闹钟 · ${When.describe(at, today)}", "备注：${step.label}", *buttons.toTypedArray(), warning = warning(step.doubtful))
+            swap(item, step.moment, step.moment.other?.let { if (step.days.isEmpty()) When.describe(it, today) else clock(it) }.orEmpty()),
+        ) + item.more + cancel(card, title)
+        card.update(title, note + leftover, *buttons.toTypedArray(), warning = warning(step.doubtful))
     }
 
     private val openClock get() = Button("打开时钟") { start(Intent(AlarmClock.ACTION_SHOW_ALARMS), null) }
 
-    private fun confirmTimer(card: Card, step: Step.SetTimer) {
-        val title = "倒计时 · ${When.describe(step.seconds)}"
+    private fun confirmTimer(item: Item, step: Step.SetTimer) {
+        val card = item.card
+        val title = title(step)
+        val leftover = if (item.leftover) "\n原来的倒计时还在走，方寸停不了，请到时钟里关掉。" else ""
         card.update(
-            title, "备注：${step.label}",
+            title, "备注：${step.label}$leftover",
             Button("开始", primary = true) {
-                if (start(phone.timerIntent(step.seconds, step.label), card)) card.update(title, "已交给系统时钟，请看一下开始了没有。", Button("打开时钟") {
-                    start(Intent(AlarmClock.ACTION_SHOW_TIMERS), null)
-                })
+                if (start(phone.timerIntent(step.seconds, step.label), card)) {
+                    item.sent = true
+                    card.update(title, "已交给系统时钟，请看一下开始了没有。$leftover", Button("打开时钟") {
+                        start(Intent(AlarmClock.ACTION_SHOW_TIMERS), null)
+                    })
+                }
             },
             cancel(card, title),
             warning = warning(step.doubtful),
         )
     }
 
-    private fun confirmEvent(card: Card, step: Step.AddEvent) {
+    private fun confirmEvent(item: Item, step: Step.AddEvent) {
+        val card = item.card
         val today = LocalDate.now()
         val moment = step.moment
-        fun time(at: LocalDateTime) = if (moment.allDay) "${When.describe(at.toLocalDate(), today)} 全天" else When.describe(at, today)
-        val title = "日程 · ${step.title}"
+        val title = title(step)
         val calendar = if (phone.canUseCalendar()) runCatching { phone.calendar() }.getOrNull() else null
-        val detail = time(moment.at) + if (moment.allDay) "" else "，提前 ${PhoneTools.REMIND_MINUTES} 分钟提醒"
+        val detail = time(moment) + when {
+            moment.allDay -> ""
+            step.remindMinutes == 0 -> "，到时提醒"
+            else -> "，提前 ${When.describe(step.remindMinutes * 60)}提醒"
+        }
+        // 已经加进日历的，改原来那一条，不再加一条
+        val saved = item.saved
         val buttons = listOfNotNull(
-            Button("添加", primary = true) {
+            if (saved != null) Button("修改", primary = true) { move(item, saved, step) }
+            else Button("添加", primary = true) {
                 when {
-                    calendar != null -> add(card, step, calendar, title, time(moment.at))
+                    calendar != null -> add(item, step, calendar)
                     phone.canUseCalendar() -> addInCalendar(card, step, title)
                     else -> withCalendar { granted ->
                         // 有了权限才知道会放进哪个日历，先显示出来再让用户点一次
-                        if (granted) confirmEvent(card, step) else addInCalendar(card, step, title)
+                        if (granted) confirm(item) else addInCalendar(card, step, title)
                     }
                 }
             },
-            moment.other?.let { Button("改成 ${When.describe(it, today)}") { confirmEvent(card, step.copy(moment = When.Moment(it, moment.at))) } },
-            cancel(card, title),
-        )
+            swap(item, moment, moment.other?.let { When.describe(it, today) }.orEmpty()),
+        ) + item.more + cancel(card, title)
         val past = moment.at < (if (moment.allDay) today.atStartOfDay() else LocalDateTime.now())
-        card.update(
-            title, detail + if (calendar == null) "" else "\n放进日历“${calendar.name}”", *buttons.toTypedArray(),
-            warning = if (past) "这个时间已经过了。" else warning(step.doubtful),
-        )
+        val place = if (saved != null) "\n原来是 ${time(saved.step.moment)}" else if (calendar == null) "" else "\n放进日历“${calendar.name}”"
+        card.update(title, detail + place, *buttons.toTypedArray(), warning = if (past) "这个时间已经过了。" else warning(step.doubtful))
     }
 
-    private fun add(card: Card, step: Step.AddEvent, calendar: PhoneTools.CalendarInfo, title: String, time: String) {
-        val event = runCatching { phone.addEvent(calendar.id, step.title, step.moment) }.getOrNull()
+    private fun time(moment: When.Moment) = LocalDate.now().let { today ->
+        if (moment.allDay) "${When.describe(moment.at.toLocalDate(), today)} 全天" else When.describe(moment.at, today)
+    }
+
+    private fun add(item: Item, step: Step.AddEvent, calendar: PhoneTools.CalendarInfo) {
+        val card = item.card
+        val title = title(step)
+        val event = runCatching { phone.addEvent(calendar.id, step.title, step.moment, step.remindMinutes) }.getOrNull()
             ?: return card.update(title, "没能添加到日历，可以打开系统日历自己加。", Button("打开日历", primary = true) { addInCalendar(card, step, title) })
-        card.update(title, "$time\n已添加到“${calendar.name}”", Button("撤销") {
+        item.saved = Saved(event, step)
+        card.update(title, "${time(step.moment)}\n已添加到“${calendar.name}”", Button("撤销") {
             val removed = runCatching { phone.removeEvent(event) }.getOrDefault(false)
+            if (removed) item.saved = null
             card.update(title, if (removed) "已撤销。" else "没能撤销，请到系统日历里删除。")
+        })
+    }
+
+    private fun move(item: Item, saved: Saved, step: Step.AddEvent) {
+        val title = title(step)
+        val old = saved.step
+        fun put(to: Step.AddEvent) = runCatching { phone.moveEvent(saved.event, to.moment, to.remindMinutes) }.getOrDefault(false).also { if (it) saved.step = to }
+        if (!put(step)) return item.card.update(title, "没能修改，可能已经在日历里删掉了。")
+        generateSequence(item.previous) { it.previous }.filter { it.saved === saved }.forEach { it.card.update(title(it.step), "已改，见下面。") }
+        item.card.update(title, "${time(step.moment)}\n已改好，原来是 ${time(old.moment)}", Button("改回去") {
+            val back = put(old)
+            if (back) item.step = old
+            item.card.update(title, if (back) "已改回 ${time(old.moment)}。" else "没能改回去，请到系统日历里改。")
         })
     }
 
@@ -359,9 +534,7 @@ class AssistantActivity : Activity() {
         if (!phone.canUseCalendar()) return card.update(title, "要先允许方寸读取日历。内容只在手机上查看。", Button("去允许", primary = true) {
             withCalendar { granted ->
                 if (granted) listEvents(card, date)
-                else card.update(title, "没有日历权限，看不了日程。", Button("打开权限设置") {
-                    start(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)), null)
-                })
+                else card.update(title, "没有日历权限，看不了日程。", permissionSettings)
             }
         })
         val events = runCatching { phone.events(date) }.getOrElse { return card.update(title, "没能读取日历。") }
@@ -373,6 +546,10 @@ class AssistantActivity : Activity() {
             val time = date.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
             start(Intent(Intent.ACTION_VIEW, CalendarContract.CONTENT_URI.buildUpon().appendPath("time").appendPath("$time").build()), null)
         })
+    }
+
+    private val permissionSettings get() = Button("打开权限设置") {
+        start(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)), null)
     }
 
     private fun openApp(card: Card, name: String, alone: Boolean) {
@@ -440,5 +617,11 @@ class AssistantActivity : Activity() {
     private companion object {
         const val CALENDAR = 1
         const val MAX_CHATS = 5
+
+        /** 没说哪天时，在今后几天里找日程。 */
+        const val SEARCH_DAYS = 7L
+
+        /** 会前提醒最多给几个别的日程选。 */
+        const val MAX_OTHERS = 3
     }
 }

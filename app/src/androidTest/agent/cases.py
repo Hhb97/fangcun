@@ -13,6 +13,8 @@ def app(name): return (O, {"name": name})
 def light(on): return (F, {"on": on})
 def search(word): return (S, {"keyword": word})
 status = (P, {})
+# 第二版：重复的闹钟。哪几天由程序算，在单元测试里测，这里只看几点抄得对不对
+def every(said): return (A, {"time": said})
 none = [[]]
 
 DEV = [
@@ -88,4 +90,25 @@ HELD = [
     ("讲个笑话", none),
     ("打开手电筒，顺便看看还有多少电", [[light(True), status]]),
     ("把手电筒关了，然后打开音乐", [[light(False), app("音乐")]]),
+]
+
+# “改成4点”“开会前半小时提醒我”不经过模型，句子在 app/src/test/resources/assistant_cases.tsv
+NEW = [
+    ("每天早上8点提醒我吃药", [[every("8点")]]),
+    ("每周一三五早上7点叫我起床", [[every("7点")]]),
+    ("工作日早上六点半叫我", [[every("六点半")]]),
+    ("每晚11点提醒我睡觉", [[every("11点")]]),
+    ("改变世界的人有哪些", none),
+    ("推迟退休是什么意思", none),
+    ("怎么把照片改成黑白的", none),
+]
+
+# 封存：选定写法以后只测一次
+NEW_HELD = [
+    ("每天晚上十点提醒我看书", [[every("十点")]]),
+    ("周一到周五早上7点叫我", [[every("7点")]]),
+    ("每周六上午9点提醒我打扫", [[every("9点")]]),
+    ("每天喝多少水合适", none),
+    ("开会迟到了怎么道歉", none),
+    ("把这句话改成英文：你好", none),
 ]

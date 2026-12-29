@@ -36,7 +36,9 @@ class PhoneTools(private val context: Context) {
 
     // region 闹钟
 
-    fun alarmIntent(at: LocalDateTime, label: String): Intent = Intent(AlarmClock.ACTION_SET_ALARM)
+    /** [days] 不为空时每周这几天重复，1 是周一。 */
+    fun alarmIntent(at: LocalDateTime, label: String, days: List<Int> = emptyList()): Intent = Intent(AlarmClock.ACTION_SET_ALARM)
+        .apply { if (days.isNotEmpty()) putIntegerArrayListExtra(AlarmClock.EXTRA_DAYS, ArrayList(days.map { it % 7 + 1 })) } // Calendar 里 1 是周日
         .putExtra(AlarmClock.EXTRA_HOUR, at.hour).putExtra(AlarmClock.EXTRA_MINUTES, at.minute)
         .putExtra(AlarmClock.EXTRA_MESSAGE, label).putExtra(AlarmClock.EXTRA_SKIP_UI, true)
 
@@ -77,32 +79,47 @@ class PhoneTools(private val context: Context) {
         return found.minByOrNull { it.first }?.second
     }
 
-    /** 返回新日程的地址，用来撤销。没说多久的按一小时，全天的不提醒。 */
-    fun addEvent(calendarId: Long, title: String, moment: When.Moment): Uri? {
-        val values = ContentValues().apply {
+    /** 没说多久的按一小时，全天的不提醒。 */
+    private fun times(moment: When.Moment) = ContentValues().apply {
+        if (moment.allDay) {
+            // 全天日程按规定用 UTC 的零点
+            val start = moment.at.toLocalDate()
+            put(Events.ALL_DAY, 1)
+            put(Events.EVENT_TIMEZONE, "UTC")
+            put(Events.DTSTART, start.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli())
+            put(Events.DTEND, start.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli())
+        } else {
+            put(Events.ALL_DAY, 0)
+            put(Events.EVENT_TIMEZONE, zone.id)
+            put(Events.DTSTART, millis(moment.at))
+            put(Events.DTEND, millis(moment.at.plusHours(1)))
+            put(Events.HAS_ALARM, 1)
+        }
+    }
+
+    /** 返回新日程的地址，用来修改和撤销。 */
+    fun addEvent(calendarId: Long, title: String, moment: When.Moment, remindMinutes: Int = REMIND_MINUTES): Uri? {
+        val values = times(moment).apply {
             put(Events.CALENDAR_ID, calendarId)
             put(Events.TITLE, title)
-            if (moment.allDay) {
-                // 全天日程按规定用 UTC 的零点
-                val start = moment.at.toLocalDate()
-                put(Events.ALL_DAY, 1)
-                put(Events.EVENT_TIMEZONE, "UTC")
-                put(Events.DTSTART, start.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli())
-                put(Events.DTEND, start.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli())
-            } else {
-                put(Events.EVENT_TIMEZONE, zone.id)
-                put(Events.DTSTART, millis(moment.at))
-                put(Events.DTEND, millis(moment.at.plusHours(1)))
-                put(Events.HAS_ALARM, 1)
-            }
         }
         val event = resolver.insert(Events.CONTENT_URI, values) ?: return null
-        if (!moment.allDay) resolver.insert(Reminders.CONTENT_URI, ContentValues().apply {
-            put(Reminders.EVENT_ID, ContentUris.parseId(event))
-            put(Reminders.MINUTES, REMIND_MINUTES)
-            put(Reminders.METHOD, Reminders.METHOD_ALERT)
-        })
+        if (!moment.allDay) remind(event, remindMinutes)
         return event
+    }
+
+    private fun remind(event: Uri, minutes: Int) = resolver.insert(Reminders.CONTENT_URI, ContentValues().apply {
+        put(Reminders.EVENT_ID, ContentUris.parseId(event))
+        put(Reminders.MINUTES, minutes)
+        put(Reminders.METHOD, Reminders.METHOD_ALERT)
+    })
+
+    /** 只用来改 [addEvent] 刚加的日程。用户可能已经在日历里删掉了，那时返回 false。 */
+    fun moveEvent(event: Uri, moment: When.Moment, remindMinutes: Int = REMIND_MINUTES): Boolean {
+        if (resolver.update(event, times(moment), null, null) == 0) return false
+        resolver.delete(Reminders.CONTENT_URI, "${Reminders.EVENT_ID} = ?", arrayOf("${ContentUris.parseId(event)}"))
+        if (!moment.allDay) remind(event, remindMinutes)
+        return true
     }
 
     fun removeEvent(event: Uri) = resolver.delete(event, null, null) > 0
@@ -114,10 +131,10 @@ class PhoneTools(private val context: Context) {
         .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis(moment.at))
         .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis(moment.at.plusHours(1)))
 
-    /** 这一天的日程，包括跨天和重复的，全天的排在前面。 */
-    fun events(date: LocalDate): List<Event> {
+    /** 从这一天开始 [days] 天的日程，包括跨天和重复的，全天的排在前面。 */
+    fun events(date: LocalDate, days: Long = 1): List<Event> {
         val from = millis(date.atStartOfDay())
-        val to = millis(date.plusDays(1).atStartOfDay())
+        val to = millis(date.plusDays(days).atStartOfDay())
         // 全天日程按 UTC 存，前后多查一天再筛选
         val uri = Instances.CONTENT_URI.buildUpon().let {
             ContentUris.appendId(it, from - DAY_MS)
@@ -134,7 +151,7 @@ class PhoneTools(private val context: Context) {
             }
         }
         val start = date.atStartOfDay()
-        return events.filter { it.start < start.plusDays(1) && (it.end > start || it.start >= start) }.sortedByDescending { it.allDay }
+        return events.filter { it.start < start.plusDays(days) && (it.end > start || it.start >= start) }.sortedByDescending { it.allDay }
     }
 
     private fun millis(time: LocalDateTime) = time.atZone(zone).toInstant().toEpochMilli()

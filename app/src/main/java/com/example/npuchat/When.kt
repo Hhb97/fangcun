@@ -2,6 +2,7 @@ package com.example.npuchat
 
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.temporal.ChronoUnit
 import kotlin.math.roundToInt
 
@@ -22,8 +23,8 @@ object When {
 
     private class Clock(val hour: Int, val minute: Int, val nextDay: Boolean, val ambiguous: Boolean)
 
-    private const val NUMBER = "[0-9零〇一二两三四五六七八九十]+"
-    private const val NUMBERS = "0123456789零〇一二两三四五六七八九十"
+    private const val NUMBER = "[0-9零〇一二两俩三四五六七八九十]+"
+    private const val NUMBERS = "0123456789零〇一二两俩三四五六七八九十"
     private const val WEEK = "一二三四五六日"
     private val monthDay = Regex("($NUMBER)月($NUMBER)[号日]?")
     private val nextMonth = Regex("下个?月($NUMBER)[号日]")
@@ -31,13 +32,13 @@ object When {
     private val dayOnly = Regex("(?<![0-9零〇一二两三四五六七八九十月])($NUMBER)[号日]")
     private val weekday = Regex("(下下|下|这|本)?个?(?:周|星期|礼拜)([一二三四五六日天])")
     private val daysLater = Regex("($NUMBER)天[之以]?后")
-    private val time = Regex("($NUMBER)(?:[:：]([0-5][0-9])|[点时](?:钟|(半|一刻|三刻)|($NUMBER)分?)?)")
+    private val time = Regex("($NUMBER)(?:[:：]([0-5][0-9])|(?:点|时(?!间))(?:钟|(半|一刻|三刻)|($NUMBER)分?)?)")
 
     private fun number(text: String): Int? {
         text.toIntOrNull()?.let { return it }
         fun digit(char: Char) = when (char) {
             '零', '〇' -> 0
-            '两' -> 2
+            '两', '俩' -> 2
             else -> "一二三四五六七八九".indexOf(char).takeIf { it >= 0 }?.plus(1)
         }
         if ('十' !in text) return text.trimStart('零', '〇').ifEmpty { "零" }.singleOrNull()?.let(::digit)
@@ -50,8 +51,133 @@ object When {
     /** 没有这一天（如 2 月 30 日）时为空。 */
     private fun day(year: Int, month: Int?, day: Int?) = runCatching { LocalDate.of(year, month!!, day!!) }.getOrNull()
 
-    /** 会重复的说法，如“每天”。系统闹钟和日历都要另外处理，第一版不支持。 */
-    fun repeats(text: String) = "每" in text || "工作日" in text
+    private const val WEEKDAY = "(?:周|星期|礼拜)"
+    private val dayRange = Regex("$WEEKDAY([一二三四五六日天])(?:到|至|[-~—～])$WEEKDAY?([一二三四五六日天])")
+    // 后面跟着“点”的是钟点，如“每周三四点”是周三的四点
+    private const val MORE_DAYS = "(?:[、,，和跟及]?$WEEKDAY?[一二三四五六日天](?![点时]))"
+    private val weekly = Regex("每个?$WEEKDAY[一二三四五六日天]$MORE_DAYS*|$WEEKDAY[一二三四五六日天]$MORE_DAYS+")
+    private val daily = Regex("每一?天|天天|每日|每个?(?:早|晚|上午|中午|下午|凌晨)")
+    private val otherRepeat = Regex("每个?月|每年|每隔|隔[一两二三]?[天日周个]|每个?[两二三四五六七八九十0-9半]|每个?小时|每分钟|节假日|除了|不包括")
+
+    /** 会重复的说法，如“每天”“周一到周五”。 */
+    fun repeats(text: String) = "每" in text || "工作日" in text || "天天" in text || dayRange.containsMatchIn(text) || weekly.containsMatchIn(text)
+
+    /** 每周重复哪几天，1 是周一，7 是周日。不重复，或者不是按周重复的（如“每个月”“每两天”）返回空。 */
+    fun days(text: String): List<Int>? {
+        fun index(char: Char) = WEEK.indexOf(char).let { if (it < 0) 7 else it + 1 }
+        if (!repeats(text) || otherRepeat.containsMatchIn(text)) return null
+        dayRange.find(text)?.let { match ->
+            val (first, last) = listOf(1, 2).map { index(match.groupValues[it][0]) }
+            return (if (first <= last) (first..last).toList() else (first..7) + (1..last)).sorted()
+        }
+        weekly.find(text)?.let { match -> return match.value.filter { it in WEEK || it == '天' }.map(::index).distinct().sorted() }
+        return when {
+            "工作日" in text -> (1..5).toList()
+            "周末" in text -> listOf(6, 7)
+            daily.containsMatchIn(text) -> (1..7).toList()
+            else -> null
+        }
+    }
+
+    /** 每周的 [days] 响的闹钟，[Moment.at] 是下一次响的时间。[text] 里只看几点。 */
+    fun repeating(text: String, days: List<Int>, now: LocalDateTime): Repeating? {
+        val clock = clock(weekly.replace(dayRange.replace(text, ""), "")) ?: return null
+        return repeating(clock, days, now, if (clock.hour < 5) 12 else 0)
+    }
+
+    /** [Clock.ambiguous] 时先用 [half]（上午是 0，下午是 12）的那个。 */
+    private fun repeating(clock: Clock, days: List<Int>, now: LocalDateTime, half: Int): Repeating {
+        // “每周五晚上 12 点”是周六的零点
+        val real = if (clock.nextDay) days.map { it % 7 + 1 }.sorted() else days
+        if (!clock.ambiguous) return Repeating(real, Moment(next(LocalTime.of(clock.hour, clock.minute), real, now)))
+        fun at(half: Int) = next(LocalTime.of(clock.hour + half, clock.minute), real, now)
+        return Repeating(real, Moment(at(half), at(12 - half)))
+    }
+
+    data class Repeating(val days: List<Int>, val moment: Moment)
+
+    /** 在 [days] 这几天里，下一次到 [time] 是什么时候。 */
+    fun next(time: LocalTime, days: List<Int>, now: LocalDateTime): LocalDateTime =
+        (0L..7L).map { now.toLocalDate().plusDays(it).atTime(time) }.first { it > now && it.dayOfWeek.value in days }
+
+    private val later = Regex("推迟|延后|延迟|推后|往后|后推|延长|再等|加|[晚迟多](?![上点])")
+    private val earlier = Regex("提前|提早|往前|前移|缩短|[早少减](?![上点晨])")
+    // “晚一点”不是晚上一点
+    private val vague = Regex("(?:[早晚迟多少快慢长短]|往[前后])一?点(?![半钟一三0-9零])")
+    private val partOfDay = Regex("[早晚]上|上午|中午|下午|傍晚|凌晨|[今明后]晚|[今明后]早")
+    private val dayCount = Regex("($NUMBER)天")
+    private val weekCount = Regex("($NUMBER)个?(?:周|星期|礼拜)(?![一二三四五六日天])")
+
+    /** 往后（正）或往前（负）挪多少秒，如“推迟半小时”。没有这个意思时为空。 */
+    fun shift(text: String): Long? {
+        if (clock(text) != null) return null
+        val back = earlier.containsMatchIn(text)
+        // 两个方向都说了，不猜
+        if (back == later.containsMatchIn(text)) return null
+        val sign = if (back) -1 else 1
+        return length(text)?.let { it * sign }
+    }
+
+    /** 一段时间有多少秒，可以是几天、几周。 */
+    fun length(text: String): Long? {
+        for ((pattern, unit) in listOf(dayCount to DAY, weekCount to 7 * DAY)) pattern.find(text)?.let { match ->
+            if (pattern.replace(text, "").any { it in NUMBERS || it == '半' }) return null
+            return number(match.groupValues[1])?.takeIf { it > 0 }?.let { it * unit }
+        }
+        return seconds(text)?.toLong()
+    }
+
+    private const val DAY = 86400L
+
+    /**
+     * 把 [old] 改成 [text] 说的时间：“4点”只改钟点，“后天”只改日期，“推迟半小时”往后挪。
+     * 没说早晚时，和原来一样。看不懂时为空。
+     */
+    fun changed(said: String, old: Moment, now: LocalDateTime): Moment? {
+        val text = vague.replace(said, "")
+        shift(text)?.let { return if (old.allDay && it % DAY != 0L) null else Moment(old.at.plusSeconds(it), allDay = old.allDay) }
+        val date = date(text, now.toLocalDate())
+        val clock = clock(text)
+        // 只说“明天下午”时不知道是几点，不能沿用原来的
+        if (clock == null) return if (date == null || time.containsMatchIn(text) || partOfDay.containsMatchIn(text)) null else Moment(date.atTime(old.at.toLocalTime()), allDay = old.allDay)
+        val base = (date ?: old.at.toLocalDate()).plusDays(if (clock.nextDay) 1 else 0)
+        fun at(hour: Int) = base.atTime(hour, clock.minute)
+        if (!clock.ambiguous) return Moment(at(clock.hour))
+        val half = half(clock, old)
+        return Moment(at(clock.hour + half), at(clock.hour + 12 - half))
+    }
+
+    /** “周末不用响”，是去掉这几天。 */
+    private val skipped = Regex("(?:不用|不要|别|不)再?(?:响|叫|提醒|闹)")
+
+    private fun half(clock: Clock, old: Moment) = if (if (old.allDay) clock.hour <= 6 else old.at.hour >= 12) 12 else 0
+
+    /** 改重复的闹钟：可以改哪几天，也可以改几点。 */
+    fun changed(said: String, old: Repeating, now: LocalDateTime): Repeating? {
+        val text = vague.replace(said, "")
+        shift(text)?.let {
+            if (it % DAY == 0L) return null
+            val time = old.moment.at.toLocalTime().plusSeconds(it)
+            return Repeating(old.days, Moment(next(time, old.days, now)))
+        }
+        // 本来就每周重复的，说“改成周三”就是每周三
+        val named = if (repeats(text)) days(text) ?: return null else if ("周末" in text) listOf(6, 7)
+            else weekday.find(text)?.let { listOf(WEEK.indexOf(it.groupValues[2]).let { index -> if (index < 0) 7 else index + 1 }) }
+        val days = when {
+            named == null -> old.days
+            skipped.containsMatchIn(text) -> (old.days - named.toSet()).ifEmpty { return null }
+            else -> named
+        }
+        val clock = clock(weekday.replace(weekly.replace(dayRange.replace(text, ""), ""), ""))
+        if (clock != null) return repeating(clock, days, now, half(clock, old.moment))
+        return if (days == old.days || time.containsMatchIn(text)) null else Repeating(days, Moment(next(old.moment.at.toLocalTime(), days, now)))
+    }
+
+    /** 系统闹钟只能设到下一次出现的那个钟点。把 [moment] 里设得到的留下，都设不到时为空。 */
+    fun reachable(moment: Moment, now: LocalDateTime): Moment? {
+        val times = listOfNotNull(moment.at, moment.other).filter { it > now && it <= now.plusDays(1) }
+        return times.firstOrNull()?.let { Moment(it, times.getOrNull(1)) }
+    }
 
     fun date(text: String, today: LocalDate): LocalDate? {
         iso.find(text)?.let { return day(number(it.groupValues[1])!!, number(it.groupValues[2]), number(it.groupValues[3])) }
@@ -110,6 +236,7 @@ object When {
     }
 
     fun alarm(text: String, now: LocalDateTime): Alarm? {
+        if ("周末" in text) return null // 没说周六还是周日
         val clock = clock(text) ?: return null
         val date = date(text, now.toLocalDate())
         fun next(hour: Int): LocalDateTime {
@@ -129,6 +256,7 @@ object When {
     }
 
     fun event(text: String, now: LocalDateTime): Moment? {
+        if ("周末" in text) return null
         val date = date(text, now.toLocalDate())
         val clock = clock(text)
         if (clock == null) return if (date == null || time.containsMatchIn(text)) null else Moment(date.atStartOfDay(), allDay = true)
@@ -203,6 +331,13 @@ object When {
     }
 
     fun describe(at: LocalDateTime, today: LocalDate) = "${describe(at.toLocalDate(), today)} ${"%02d:%02d".format(at.hour, at.minute)}"
+
+    /** 如“每天”“每周一、三、五”。 */
+    fun describe(days: List<Int>): String = when {
+        days.size == 7 -> "每天"
+        days == (1..5).toList() -> "周一到周五"
+        else -> "每周" + days.joinToString("、") { "${WEEK[it - 1]}" }
+    }
 
     fun describe(seconds: Int): String = listOf(seconds / 3600 to "小时", seconds % 3600 / 60 to "分钟", seconds % 60 to "秒")
         .filter { it.first > 0 }.joinToString(" ") { "${it.first} ${it.second}" }

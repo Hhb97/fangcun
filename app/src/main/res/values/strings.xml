@@ -67,9 +67,10 @@
     <string name="assistant_loading">正在准备</string>
     <string name="assistant_hint">要做什么</string>
     <string name="assistant_empty">说一句话，我来操作手机</string>
-    <string name="assistant_note">闹钟、倒计时和日程，你点了才会执行。每句话单独处理，不记得上一句。</string>
+    <string name="assistant_note">闹钟、倒计时和日程，你点了才会执行。说完还可以接着改，例如“改成8点”。</string>
     <string-array name="assistant_examples">
         <item>明早7点叫我起床</item>
+        <item>每天早上8点提醒我吃药</item>
         <item>倒计时25分钟</item>
         <item>明天有什么安排</item>
         <item>打开手电筒</item>

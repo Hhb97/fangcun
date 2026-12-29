@@ -35,7 +35,9 @@ import java.io.File
  * `-e mode context` 只测上下文用量和自动压缩，`-e mode storage` 只测存储和旧数据导入，
  * `-e mode preload` 只测提前重读旧对话，
  * `-e mode cloud` 只测云端模型，要用联网版，并先在电脑上运行 mock_cloud.py 和 `adb reverse tcp:18080 tcp:18080`，不连真正的百炼，
+ * `-e mode commands` 只用应用里的代码量助手选工具准不准，不执行，指令先放到 files/agent_trial.json，
  * `-e mode assistant` 只测助手，会拦住真正的闹钟，日历只写进临时建的测试日历，
+ * `-e mode assistant_flow` 同上，但不跑那些量准确率的指令，
  * `-e mode ball` 只测悬浮球（要先允许悬浮窗权限），`-e mode loops` 比较各个 NPU 模型是否容易复读。
  */
 class DeviceTest : Instrumentation() {
@@ -108,7 +110,8 @@ class DeviceTest : Instrumentation() {
                 "ball" -> ball()
                 "cloud" -> cloud()
                 "agent" -> agent()
-                "assistant" -> assistant()
+                "assistant", "assistant_flow" -> assistant()
+                "commands" -> commands()
                 else -> run()
             }
         } catch (e: Throwable) {
@@ -946,7 +949,7 @@ class DeviceTest : Instrumentation() {
         val screen = assistant!!
         fun status() = screen.findViewById<TextView>(R.id.assistant_status).text.toString()
         var start = SystemClock.elapsedRealtime()
-        waitFor("助手准备好") { "Gemma 4" in status() }
+        runCatching { waitFor("助手准备好") { "Gemma 4" in status() } }.onFailure { error("${it.message}；助手显示“${status()}”，页面已离开：${!screen.hasWindowFocus()}") }
         report("  换成 Gemma 4 用了 ${SystemClock.elapsedRealtime() - start} 毫秒")
         shot("assistant_empty")
         val list = screen.findViewById<android.widget.LinearLayout>(R.id.assistant_list)
@@ -956,7 +959,7 @@ class DeviceTest : Instrumentation() {
             val row = view.findViewById<android.widget.LinearLayout>(R.id.card_buttons)
             return Shown(text(R.id.card_title), text(R.id.card_detail), text(R.id.card_warning), (0 until row.childCount).map { (row.getChildAt(it) as TextView).text.toString() }, view)
         }
-        fun say(text: String): List<Shown> {
+        fun say(text: String, quiet: Boolean = false): List<Shown> {
             val count = list.childCount
             ui {
                 screen.findViewById<EditText>(R.id.assistant_input).setText(text)
@@ -967,7 +970,8 @@ class DeviceTest : Instrumentation() {
             val ms = SystemClock.elapsedRealtime() - begin
             var cards = emptyList<Shown>()
             ui { cards = (count + 1 until list.childCount).map(list::getChildAt).filter { it.findViewById<View?>(R.id.card_title) != null }.map(::read) }
-            report("  $text（$ms 毫秒）→ " + cards.joinToString("；") { "${it.title} | ${if ("日程" in it.title) "（不记录）" else it.detail.replace("\n", "⏎").take(60)} | ${it.warning} | ${it.buttons}" }.ifEmpty { "直接回答" })
+            // 会前提醒的卡片上有用户自己的日程，不写进记录
+            if (quiet) report("  $text（$ms 毫秒）→ ${cards.size} 张卡片") else report("  $text（$ms 毫秒）→ " + cards.joinToString("；") { "${it.title} | ${if ("日程" in it.title) "（不记录）" else it.detail.replace("\n", "⏎").take(60)} | ${it.warning} | ${it.buttons}" }.ifEmpty { "直接回答" })
             return cards
         }
         fun press(card: Shown, label: String): Shown {
@@ -980,6 +984,7 @@ class DeviceTest : Instrumentation() {
             return result!!
         }
 
+        check("还没说过别的时，没有可以改的", say("改成4点").single().let { "没有可以改的" in it.detail && it.buttons.isEmpty() })
         val alarm = say("明早7点叫我起床").single()
         check("闹钟先让用户确认，没有自动设", "07:00" in alarm.title && "明天" in alarm.title && "设闹钟" in alarm.buttons && opened.isEmpty() && alarm.warning.isEmpty())
         shot("assistant_alarm")
@@ -999,7 +1004,7 @@ class DeviceTest : Instrumentation() {
         check("一个半小时没有记错", "1 小时 30 分钟" in timer.title && timer.warning.isEmpty())
         press(timer, "开始")
         check("倒计时长度正确", opened.last().getIntExtra(android.provider.AlarmClock.EXTRA_LENGTH, 0) == 5400)
-        check("重复的闹钟说明做不了", say("每天早上7点叫我").single().let { "重复" in it.detail && it.buttons.isEmpty() })
+        changes(::say, ::press, ::read, opened)
         check("后天的闹钟说明做不了", say("后天早上8点叫我起床").single().let { "加到日历" in it.detail || "日程" in it.title })
 
         check("打开手电筒", say("太黑了，照个亮").single().let { it.title == "手电筒" && "已打开" in it.detail })
@@ -1021,7 +1026,7 @@ class DeviceTest : Instrumentation() {
         check("分两步的指令也做完", steps.map { it.title } == listOf("手电筒", "打开应用 · 设置") && "已关闭" in steps[0].detail && "已打开" in steps[1].detail)
         shot("assistant_cards")
 
-        calendar(::say, ::press, opened)
+        calendar(::say, { say(it, quiet = true) }, ::press, ::read, opened)
 
         ui { screen.findViewById<EditText>(R.id.assistant_input).setText("写一篇一千字的作文") }
         ui { screen.findViewById<View>(R.id.assistant_send).performClick() }
@@ -1029,7 +1034,7 @@ class DeviceTest : Instrumentation() {
         ui { screen.findViewById<View>(R.id.assistant_send).performClick() }
         check("可以停止", !screen.busy)
 
-        everyCommand()
+        if (mode == "assistant") everyCommand()
 
         ui { screen.findViewById<View>(R.id.assistant_close).performClick() }
         start = SystemClock.elapsedRealtime()
@@ -1041,8 +1046,96 @@ class DeviceTest : Instrumentation() {
 
     private fun engine() = ChatSession::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(session) as ChatEngine
 
+    /** 重复的闹钟，以及接着上一句改。 */
+    private fun changes(say: (String) -> List<Shown>, press: (Shown, String) -> Shown, read: (View) -> Shown, opened: List<Intent>) {
+        fun now(card: Shown): Shown { var result = card; ui { result = read(card.view) }; return result }
+        val weekly = say("每周一三五早上7点叫我起床").single()
+        check("重复的闹钟写明哪几天", "每周一、三、五 07:00" in weekly.title && "下次响" in weekly.detail && weekly.warning.isEmpty())
+        shot("assistant_weekly")
+        press(weekly, "设闹钟")
+        val days = opened.last().getIntegerArrayListExtra(android.provider.AlarmClock.EXTRA_DAYS)
+        check("重复的日子交给了系统时钟：$days", days == listOf(java.util.Calendar.MONDAY, java.util.Calendar.WEDNESDAY, java.util.Calendar.FRIDAY) && opened.last().getIntExtra(android.provider.AlarmClock.EXTRA_HOUR, -1) == 7)
+        check("每天的", say("每天早上8点提醒我吃药").single().let { "每天 08:00" in it.title && "设闹钟" in it.buttons })
+        check("每个月的说明做不了", say("每个月1号早上9点提醒我交房租").single().let { "只会设" in it.detail && it.buttons.isEmpty() })
+
+        val first = say("明早7点叫我起床").single()
+        val second = say("改成8点").single()
+        check("接着上一句改闹钟：${second.title}", "08:00" in second.title && "明天" in second.title && "设闹钟" in second.buttons)
+        check("原来那张卡片作废", now(first).let { "已改" in it.detail && it.buttons.isEmpty() })
+        press(second, "设闹钟")
+        check("设的是改过的时间", opened.last().let { it.getIntExtra(android.provider.AlarmClock.EXTRA_HOUR, -1) == 8 && it.getIntegerArrayListExtra(android.provider.AlarmClock.EXTRA_DAYS) == null })
+        val third = say("推迟半小时").single()
+        check("设过的再改，提醒删掉原来的", "08:30" in third.title && "原来的闹钟还在" in third.detail)
+        shot("assistant_change")
+        press(third, "取消")
+        say("倒计时25分钟")
+        val timer = say("改成半小时").single()
+        check("改倒计时：${timer.title}", "30 分钟" in timer.title && "开始" in timer.buttons)
+        press(timer, "取消")
+    }
+
+    /** 在测试日历里放两个日程，看会前提醒找得对不对。卡片上可能有用户自己的日程，不记录也不截图。 */
+    private fun reminders(calendar: Long, phone: PhoneTools, say: (String) -> List<Shown>, press: (Shown, String) -> Shown) {
+        val today = java.time.LocalDate.now()
+        val soon = phone.addEvent(calendar, "方寸测试例会", When.Moment(today.plusDays(1).atTime(10, 0)))!!
+        val far = phone.addEvent(calendar, "方寸测试体检", When.Moment(today.plusDays(5).atTime(14, 0)))!!
+        try {
+            val reminder = say("明天方寸测试例会之前半小时提醒我").single()
+            check("会前提醒算出时间，等用户确认", "闹钟" in reminder.title && "09:30" in reminder.title && "10:00 方寸测试例会" in reminder.detail && "设闹钟" in reminder.buttons)
+            val earlier = say("改成提前一小时").single()
+            check("改会前提醒，从日程开始往前算", "09:00" in earlier.title)
+            press(earlier, "取消")
+            val both = say("打开手电筒，明天方寸测试例会前10分钟提醒我")
+            check("和别的事一起说，也不会当成倒计时：${both.map { it.title.take(5) }}", both.size == 2 && both.any { it.title == "手电筒" } && both.any { "09:50" in it.title })
+            say("关掉手电筒")
+            val cards = say("明天下午3点方寸测试碰头，加到日历，提前半小时提醒我")
+            val early = cards.first()
+            check("只有一张卡片：${cards.map { it.title to it.detail.take(40) }}", cards.size == 1)
+            check("加日程时说了提前多久", "提前 30 分钟提醒" in early.detail && "15:00" in early.detail)
+            press(early, "取消")
+            val days = say("方寸测试体检前一天提醒我").single()
+            check("闹钟设不到的，加一条到时提醒的日程", "日程 · 提醒：方寸测试体检" == days.title && "14:00，到时提醒" in days.detail && "添加" in days.buttons)
+            press(days, "取消")
+        } finally {
+            check("删除测试日程", phone.removeEvent(soon) && phone.removeEvent(far))
+        }
+    }
+
+    /**
+     * 加进日历以后再改，改的是同一条。点“添加”会放进用户自己的日历，所以不点，
+     * 而是在测试日历里放一条，再告诉界面这张卡片已经加好了。
+     */
+    private fun changeEvent(calendar: Long, phone: PhoneTools, say: (String) -> List<Shown>, press: (Shown, String) -> Shown, read: (View) -> Shown) {
+        val card = say("下周三下午两点方寸测试体检，加到日历").single()
+        val date = java.time.LocalDate.now().let { it.minusDays(it.dayOfWeek.value - 1L).plusDays(9) }
+        fun starts() = phone.events(date).filter { "方寸测试" in it.title }.map { it.start.hour }
+        val event = phone.addEvent(calendar, "方寸测试体检", When.Moment(date.atTime(14, 0)))!!
+        try {
+            fun field(owner: Any, name: String) = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }
+            val item = (field(assistant!!, "recent").get(assistant) as List<*>).single()!!
+            val saved = Class.forName("com.example.npuchat.AssistantActivity\$Saved").declaredConstructors.first { it.parameterCount == 2 }.apply { isAccessible = true }
+            field(item, "saved").set(item, saved.newInstance(event, field(item, "step").get(item)))
+
+            val changed = say("改成4点").single()
+            check("已经加了的要点“修改”，写明原来的时间", "修改" in changed.buttons && "16:00" in changed.detail && "14:00" in changed.detail && starts() == listOf(14))
+            val done = press(changed, "修改")
+            check("改的是同一条，没有多加", starts() == listOf(16) && "已改好" in done.detail)
+            var old = card
+            ui { old = read(card.view) }
+            check("原来的卡片作废", "已改" in old.detail && old.buttons.isEmpty())
+            press(changed, "改回去")
+            check("可以改回去", starts() == listOf(14))
+            val again = say("推迟一天").single()
+            check("改回去以后再改，从现在的时间算", "14:00" in again.detail && "修改" in again.buttons)
+            press(again, "取消")
+            check("取消了就不改", starts() == listOf(14))
+        } finally {
+            check("删除改过的测试日程", phone.removeEvent(event))
+        }
+    }
+
     /** 没有权限时的提示，以及在临时日历里添加、查看和撤销。 */
-    private fun calendar(say: (String) -> List<Shown>, press: (Shown, String) -> Shown, opened: List<Intent>) {
+    private fun calendar(say: (String) -> List<Shown>, quietly: (String) -> List<Shown>, press: (Shown, String) -> Shown, read: (View) -> Shown, opened: List<Intent>) {
         val phone = PhoneTools(targetContext)
         if (!phone.canUseCalendar()) {
             val asked = say("明天有什么安排").single()
@@ -1084,6 +1177,10 @@ class DeviceTest : Instrumentation() {
             val events = titles(day)
             check("写入后能查到，时间正确", events.map { it.title } == listOf("方寸测试全天", "方寸测试开会") && events[1].start == day.atTime(15, 0) && events[1].end == day.atTime(16, 0))
             check("前后一天查不到", titles(day.minusDays(1)).isEmpty() && titles(day.plusDays(1)).isEmpty())
+            check("改到别的时间", phone.moveEvent(timed, When.Moment(day.plusDays(1).atTime(9, 30))) && titles(day).map { it.title } == listOf("方寸测试全天") && titles(day.plusDays(1)).single().start == day.plusDays(1).atTime(9, 30))
+            check("全天的改成有钟点的", phone.moveEvent(whole, When.Moment(day.atTime(8, 0))) && titles(day).single().let { !it.allDay && it.start == day.atTime(8, 0) })
+            reminders(id, phone, quietly, press)
+            changeEvent(id, phone, quietly, press, read)
             check("可以撤销", phone.removeEvent(timed) && phone.removeEvent(whole) && titles(day).isEmpty())
         } finally {
             check("删除测试日历", targetContext.contentResolver.delete(android.content.ContentUris.withAppendedId(calendars, android.content.ContentUris.parseId(calendar)), null, null) == 1)
@@ -1116,6 +1213,14 @@ class DeviceTest : Instrumentation() {
         }
         File(targetContext.filesDir, "agent_result.json").writeText(org.json.JSONArray().put(org.json.JSONObject().put("name", "said2（应用里的代码）").put("answers", answers)).toString())
         report("  跑完 ${cases.length()} 句指令")
+    }
+
+    private fun commands() {
+        ready()
+        val done = java.util.concurrent.CountDownLatch(1)
+        engine().load(ModelStore.assistant(targetContext)!!, Accelerator.CPU) { done.countDown() }
+        done.await(60, java.util.concurrent.TimeUnit.SECONDS)
+        everyCommand()
     }
 
     /** 只量模型选工具准不准，见 [AgentTrial]。 */
